@@ -179,7 +179,7 @@ endpoints:
     #grammar: "ebnf"
     json:
       #reasoning_effort: high
-      #thinking_token_budget: 100000
+      #thinking_token_budget: 10000
       #stream: true
 
   - name: "llama.cpp vulkan minimal"

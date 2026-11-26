@@ -499,7 +499,7 @@ Model: gpt-5.5 (high)
   Average tokens: 4817.62
   Average duration: 9.60 s
 
-# temperature: 0 reasoning_effort: max
+# temperature: 0 reasoning_effort: max thinking_token_budget: 10000
 Model: DeepSeek-V4.1-Flash-1017 (max, temp 0) {0.4.1}
   Accuracy: 70.24% (793/1129)
   Accuracy (aligned): 74.40% (840/1129)
