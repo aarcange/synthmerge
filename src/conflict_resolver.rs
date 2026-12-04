@@ -166,10 +166,9 @@ impl<'a> ConflictResolver<'a> {
                     "/",
                     env!("CARGO_PKG_VERSION")
                 ));
-                let use_backticks = endpoint.use_backticks;
-                let message = self.create_message(&patch, &code, use_backticks);
-                let git_diff = self.create_git_diff(conflict, use_backticks);
-                let training = Self::create_training(use_backticks);
+                let message = self.create_message(&patch, &code);
+                let git_diff = self.create_git_diff(conflict);
+                let training = Self::create_training();
                 let api_request = ApiRequest {
                     prompt: prompt.clone(),
                     training,
@@ -574,17 +573,20 @@ impl<'a> ConflictResolver<'a> {
     }
 
     /// Create a prompt for the AI to resolve the conflict
-    fn git_diff(git_diff: Option<String>, use_backticks: bool) -> Option<String> {
+    fn git_diff(git_diff: Option<String>) -> Option<String> {
         git_diff.map(|s| {
-            let mut diff_block = format!(
+            let inner_diff_block = format!(
                 r#"{diff_start}
 {s}{diff_end}"#,
                 diff_start = Self::DIFF_START,
                 diff_end = Self::DIFF_END,
             );
-            if use_backticks {
-                diff_block = format!("{}\n{}\n{}", Self::BACKTICK, diff_block, Self::BACKTICK);
-            }
+            let diff_block = format!(
+                "{}\n{}\n{}",
+                Self::BACKTICK,
+                inner_diff_block,
+                Self::BACKTICK
+            );
             format!(
                 r#"The PATCH originates from the DIFF between {diff_start}{diff_end}.
 
@@ -596,7 +598,7 @@ impl<'a> ConflictResolver<'a> {
         })
     }
 
-    fn code_snippets(conflict: &Conflict, use_backticks: bool) -> Option<String> {
+    fn code_snippets(conflict: &Conflict) -> Option<String> {
         let code_snippets = &conflict.code_snippets;
         if code_snippets.is_empty() {
             return None;
@@ -618,21 +620,19 @@ impl<'a> ConflictResolver<'a> {
         }
         let snippets_with_wrappers = snippets_with_wrappers.join("\n");
 
-        let mut code_snippets_block = format!(
+        let inner_code_snippets_block = format!(
             r#"{code_snippets_start}
 {snippets_with_wrappers}
 {code_snippets_end}"#,
             code_snippets_start = Self::CODE_SNIPPETS_START,
             code_snippets_end = Self::CODE_SNIPPETS_END,
         );
-        if use_backticks {
-            code_snippets_block = format!(
-                "{}\n{}\n{}",
-                Self::BACKTICK,
-                code_snippets_block,
-                Self::BACKTICK
-            );
-        }
+        let code_snippets_block = format!(
+            "{}\n{}\n{}",
+            Self::BACKTICK,
+            inner_code_snippets_block,
+            Self::BACKTICK
+        );
 
         Some(format!(
             r#"Review the other conflicting CODE SNIPPETS in {file_path} between {code_snippets_start}{code_snippets_end}.
@@ -645,16 +645,19 @@ impl<'a> ConflictResolver<'a> {
         ))
     }
 
-    fn raw_patch(raw_patch: &str, file_path: &str, use_backticks: bool) -> String {
-        let mut diff_block = format!(
+    fn raw_patch(raw_patch: &str, file_path: &str) -> String {
+        let inner_diff_block = format!(
             r#"{diff_start}
 {raw_patch}{diff_end}"#,
             diff_start = Self::DIFF_START,
             diff_end = Self::DIFF_END,
         );
-        if use_backticks {
-            diff_block = format!("{}\n{}\n{}", Self::BACKTICK, diff_block, Self::BACKTICK);
-        }
+        let diff_block = format!(
+            "{}\n{}\n{}",
+            Self::BACKTICK,
+            inner_diff_block,
+            Self::BACKTICK
+        );
         format!(
             r#"The DIFF for {file_path} is between {diff_start}{diff_end}.
 
@@ -665,12 +668,12 @@ impl<'a> ConflictResolver<'a> {
         )
     }
 
-    fn create_git_diff(&self, conflict: &Conflict, use_backticks: bool) -> Option<String> {
+    fn create_git_diff(&self, conflict: &Conflict) -> Option<String> {
         let mut parts = Vec::new();
         let mut has_diff = false;
         if let Some(diff) = &self.git_diff
             && diff.contains(&conflict.file_path)
-            && let Some(formatted_diff) = Self::git_diff(Some(diff.clone()), use_backticks)
+            && let Some(formatted_diff) = Self::git_diff(Some(diff.clone()))
         {
             parts.push(formatted_diff);
             has_diff = true;
@@ -679,11 +682,10 @@ impl<'a> ConflictResolver<'a> {
             parts.push(Self::raw_patch(
                 conflict.conflict_raw_patch.as_ref().unwrap(),
                 &conflict.file_path,
-                use_backticks,
             ));
             has_diff = true;
         }
-        if let Some(snippets) = Self::code_snippets(conflict, use_backticks) {
+        if let Some(snippets) = Self::code_snippets(conflict) {
             parts.push(snippets);
             if has_diff {
                 parts.push("Apply only the adapted PATCH, do not apply other parts of the DIFF to the CODE. The entire DIFF will be applied to all CODE SNIPPETS to produce the final PATCHED CODE SNIPPETS. Adapt the PATCH accordingly so the PATCHED CODE works correctly with the PATCHED CODE SNIPPETS.".to_string());
@@ -743,8 +745,8 @@ FINALLY answer with the final PATCHED CODE between {patched_code_start}{patched_
         )
     }
 
-    fn create_training(use_backticks: bool) -> String {
-        let mut patch_block = format!(
+    fn create_training() -> String {
+        let patch_block = format!(
             r#"{patch_start}
 @@ -1,7 +1,7 @@
  
@@ -760,7 +762,7 @@ FINALLY answer with the final PATCHED CODE between {patched_code_start}{patched_
             patch_end = Self::PATCH_END,
         );
 
-        let mut code_block = format!(
+        let code_block = format!(
             r#"{code_start}
 
 extern struct feat feat;
@@ -774,7 +776,7 @@ static inline struct feat *get_extra_something(double option, struct device *obj
             code_end = Self::CODE_END,
         );
 
-        let mut patched_code_block = format!(
+        let patched_code_block = format!(
             r#"{patched_code_start}
 
 extern struct feat feat;
@@ -788,16 +790,14 @@ static inline struct feat *get_special_something(double option, struct device *d
             patched_code_end = Self::PATCHED_CODE_END,
         );
 
-        if use_backticks {
-            patch_block = format!("{}\n{}\n{}", Self::BACKTICK, patch_block, Self::BACKTICK);
-            code_block = format!("{}\n{}\n{}", Self::BACKTICK, code_block, Self::BACKTICK);
-            patched_code_block = format!(
-                "{}\n{}\n{}",
-                Self::BACKTICK,
-                patched_code_block,
-                Self::BACKTICK
-            );
-        }
+        let patch_block = format!("{}\n{}\n{}", Self::BACKTICK, patch_block, Self::BACKTICK);
+        let code_block = format!("{}\n{}\n{}", Self::BACKTICK, code_block, Self::BACKTICK);
+        let patched_code_block = format!(
+            "{}\n{}\n{}",
+            Self::BACKTICK,
+            patched_code_block,
+            Self::BACKTICK
+        );
 
         format!(
             r#"Learn from the following training example:
@@ -811,23 +811,21 @@ static inline struct feat *get_special_something(double option, struct device *d
         )
     }
 
-    fn create_message(&self, patch: &String, code: &String, use_backticks: bool) -> String {
-        let mut patch_str = format!(
+    fn create_message(&self, patch: &String, code: &String) -> String {
+        let patch_str = format!(
             r#"{patch_start}
 {patch}{patch_end}"#,
             patch_start = Self::PATCH_START,
             patch_end = Self::PATCH_END,
         );
-        let mut code_str = format!(
+        let code_str = format!(
             r#"{code_start}
 {code}{code_end}"#,
             code_start = Self::CODE_START,
             code_end = Self::CODE_END,
         );
-        if use_backticks {
-            patch_str = format!("{}\n{}\n{}", Self::BACKTICK, patch_str, Self::BACKTICK);
-            code_str = format!("{}\n{}\n{}", Self::BACKTICK, code_str, Self::BACKTICK);
-        }
+        let patch_str = format!("{}\n{}\n{}", Self::BACKTICK, patch_str, Self::BACKTICK);
+        let code_str = format!("{}\n{}\n{}", Self::BACKTICK, code_str, Self::BACKTICK);
         format!("{}\n\n{}\n", patch_str, code_str)
     }
 

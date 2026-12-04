@@ -321,16 +321,6 @@ Streaming responses over Server-Sent Events are supported for OpenAI-compatible 
   - With `stream: true`, Anthropic may send periodic `ping` events (and `thinking_delta` events unless the thinking output is omitted) while the model thinks, but `message_start` is sent before prefill completes: `read_timeout` still needs to cover the prefill time after `message_start` up to the first `content_block_delta` (and then the idle time between chunks)
   - Timeouts are not retried on the same endpoint (fallbacks are still tried), so leave an ample margin
 
-## 🔤 Markdown Backtick Support
-
-Markdown backtick fences are enabled by default. However, if a specific model gets confused by the superflous fences they can be disabled:
-
-```yaml
-endpoints:
-  - name: "Model without backticks"
-    use_backticks: false
-```
-
 ## 🎨 Emacs Integration
 
 `synthmerge` ships with a modified `smerge-mode` plugin for that provides a visual interface to review and select AI-generated solutions alongside the original conflict [markers](git-conflict-solutions-marker.md).

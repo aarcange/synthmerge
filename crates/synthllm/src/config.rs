@@ -37,8 +37,6 @@ pub struct EndpointConfig {
     pub headers: Option<EndpointHeaders>,
     #[serde(default)]
     pub primary: bool,
-    #[serde(default = "default_use_backticks")]
-    pub use_backticks: bool,
     #[serde(default)]
     pub no_user_agent: bool,
     #[serde(default)]
@@ -64,10 +62,6 @@ fn default_delay() -> u64 {
 
 fn default_max_delay() -> u64 {
     600000
-}
-
-fn default_use_backticks() -> bool {
-    true
 }
 
 macro_rules! check_conflicting_context_fields {
