@@ -222,7 +222,7 @@ impl StreamAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conflict_resolver::ConflictResolver;
+    use crate::markers::PatchedCodeMarkers;
     use crate::prob;
 
     fn acc_with(events: &[&str], anthropic: bool) -> StreamAccumulator {
@@ -258,8 +258,8 @@ mod tests {
             choice["message"]["content"],
             format!(
                 "{}\nhello\n{}",
-                ConflictResolver::PATCHED_CODE_START,
-                ConflictResolver::PATCHED_CODE_END
+                PatchedCodeMarkers::default().start,
+                PatchedCodeMarkers::default().end
             )
         );
         assert_eq!(choice["message"]["role"], "assistant");
@@ -347,14 +347,14 @@ mod tests {
             &[
                 &format!(
                     r#"{{"choices":[{{"index":0,"delta":{{"content":"{}\n"}},"finish_reason":null,"logprobs":{{"content":[{{"token":"{}\n","logprob":0.0}}]}}}}]}}"#,
-                    ConflictResolver::PATCHED_CODE_START,
-                    ConflictResolver::PATCHED_CODE_START
+                    PatchedCodeMarkers::default().start,
+                    PatchedCodeMarkers::default().start
                 ),
                 r#"{"choices":[{"index":0,"delta":{"content":"hello\n"},"finish_reason":null,"logprobs":{"content":[{"token":"hello\n","logprob":-0.5}]}}]}"#,
                 &format!(
                     r#"{{"choices":[{{"index":0,"delta":{{"content":"{}"}},"finish_reason":null,"logprobs":{{"content":[{{"token":"{}","logprob":-1.0}}]}}}}]}}"#,
-                    ConflictResolver::PATCHED_CODE_END,
-                    ConflictResolver::PATCHED_CODE_END
+                    PatchedCodeMarkers::default().end,
+                    PatchedCodeMarkers::default().end
                 ),
                 r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
             ],
@@ -362,7 +362,7 @@ mod tests {
         );
         let value = parse(&acc.finish().unwrap());
         let mut perplexity = Vec::<String>::new();
-        let logprob = prob::logprob(&value, &mut perplexity);
+        let logprob = prob::logprob(&value, &mut perplexity, &PatchedCodeMarkers::default());
         assert_eq!(logprob, Some(-0.5));
     }
 
@@ -405,12 +405,12 @@ mod tests {
                 r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
                 &format!(
                     r#"{{"type":"content_block_delta","index":1,"delta":{{"type":"text_delta","text":"{}\n"}}}}"#,
-                    ConflictResolver::PATCHED_CODE_START
+                    PatchedCodeMarkers::default().start
                 ),
                 r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hello\n"}}"#,
                 &format!(
                     r#"{{"type":"content_block_delta","index":1,"delta":{{"type":"text_delta","text":"{}"}}}}"#,
-                    ConflictResolver::PATCHED_CODE_END
+                    PatchedCodeMarkers::default().end
                 ),
                 r#"{"type":"content_block_stop","index":1}"#,
                 r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#,
@@ -428,8 +428,8 @@ mod tests {
         assert_eq!(blocks[1]["type"], "text");
         let expected = format!(
             "{}\nhello\n{}",
-            ConflictResolver::PATCHED_CODE_START,
-            ConflictResolver::PATCHED_CODE_END
+            PatchedCodeMarkers::default().start,
+            PatchedCodeMarkers::default().end
         );
         assert_eq!(blocks[1]["text"], expected);
         // The handler extracts the text from the first block with

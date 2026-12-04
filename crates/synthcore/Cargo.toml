@@ -1,0 +1,21 @@
+[package]
+name = "synthcore"
+version = "0.1.0"
+edition = "2024"
+description = "Git, hunk and patch-location utilities"
+repository = "https://gitlab.com/aarcange/synthmerge"
+license = "GPL-3.0-or-later OR AGPL-3.0-or-later"
+
+[dependencies]
+synthllm = { version = "0.1.0", path = "../synthllm" }
+anyhow = "1.0"
+regex = "1.13"
+memchr = "2.8"
+similar = "3.2"
+textdistance = "1.1"
+sha2 = "0.11"
+serde_json = "1.0"
+lmdb = "0.8"
+shellexpand = "3.1"
+log = "0.4"
+tempfile = "3.27"

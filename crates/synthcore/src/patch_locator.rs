@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later OR AGPL-3.0-or-later
 // Copyright (C) 2026  Red Hat, Inc.
 
-use crate::conflict_resolver::{CommitType, Conflict, ResolvedConflict, Snippet};
+use crate::conflict::{CommitType, Conflict, ResolvedConflict, Snippet};
 use crate::fast_search::*;
 use crate::git_utils::ContextLines;
 use crate::hunk::Hunk;
-use crate::lmdb_cache::{LmdbCacheImpl, PatchLocatorCache};
 use anyhow::Result;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use synthllm::lmdb_cache::{LmdbCacheImpl, PatchLocatorCache};
 use textdistance::nstr;
 
 pub struct PatchLocator {

@@ -1,111 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later OR AGPL-3.0-or-later
 // Copyright (C) 2025-2026  Red Hat, Inc.
 
-use crate::api_client::{ApiClient, ApiRequest, ApiResponse};
-use crate::config::{Config, EndpointConfig, EndpointTypeConfig};
-use crate::hunk::Hunk;
-use crate::lmdb_cache::{ApiCache, LmdbCacheImpl};
-use crate::prob;
 use anyhow::Result;
 use futures::future::select_all;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub enum CommitType {
-    Clean,
-    CleanDisabled,
-    ConflictAndClean,
-    #[default]
-    Conflict,
-}
-
-impl CommitType {
-    pub fn is_clean(&self) -> bool {
-        matches!(self, CommitType::Clean | CommitType::CleanDisabled)
-    }
-
-    pub fn is_conflict(&self) -> bool {
-        matches!(self, CommitType::Conflict | CommitType::ConflictAndClean)
-    }
-}
-
-impl std::ops::Add for CommitType {
-    type Output = Result<Self>;
-
-    fn add(self, other: Self) -> Self::Output {
-        use CommitType::*;
-        match (self, other) {
-            (Clean, Clean) => Ok(Clean),
-            (Conflict, Conflict) => Ok(Conflict),
-            (CleanDisabled, CleanDisabled) => Ok(CleanDisabled),
-            (Clean, CleanDisabled) => Ok(Clean),
-            (CleanDisabled, Clean) => Ok(Clean),
-            (_, _) => Ok(ConflictAndClean),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Conflict {
-    pub file_path: String,
-    pub conflict_code: String,
-    pub head_context: String,
-    pub tail_context: String,
-    pub conflict_patch: String,
-    pub conflict_raw_patch: Option<String>,
-    pub start_line: usize,
-    pub nr_conflict_lines: usize,
-    pub local_start: usize,
-    pub local_end: usize,
-    pub new_local_start: usize,
-    pub new_local_end: usize,
-    pub base_start: usize,
-    pub base_end: usize,
-    pub remote_start: usize,
-    pub remote_end: usize,
-    pub nr_head_context_lines: usize,
-    pub nr_tail_context_lines: usize,
-    pub marker_size: usize,
-    pub commit_type: CommitType,
-    pub merged_local_lines: Arc<Vec<String>>,
-    pub code_snippets: Arc<Vec<Snippet>>,
-    pub hunks: Vec<Hunk>,
-    pub conflict_relocation: bool,
-    /// Lowest calc_distances value found by previous relocation
-    /// passes: any relocation candidate with a distance greater or
-    /// equal to this value is ignored in the next passes, so the
-    /// relocation can't ping-pong between two positions forever.
-    pub relocation_distance: Option<f64>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ResolvedConflict {
-    pub conflict: Conflict,
-    pub resolved_version: String,
-    pub model: String,
-    pub duration: f64,
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub logprob: Option<f64>,
-    pub deduplicated_conflicts: Vec<ResolvedConflict>,
-    pub endpoint_index: usize,
-    pub multi: Option<usize>,
-    pub beam: Option<usize>,
-    pub no_change: bool,
-}
+use synthcore::conflict::{CommitType, Conflict, ResolvedConflict};
+use synthcore::diff::create_diff;
+use synthllm::api_client::{ApiClient, ApiRequest, ApiResponse};
+use synthllm::config::{Config, EndpointConfig, EndpointTypeConfig};
+use synthllm::lmdb_cache::{ApiCache, LmdbCacheImpl};
+use synthllm::markers::PatchedCodeMarkers;
+use synthllm::prob;
 
 pub struct ResolverErrors {
     pub errors: HashMap<String, usize>,
     pub retry_files: HashSet<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Snippet {
-    pub snippet: String,
-    pub local_start: usize,
-    pub local_end: usize,
 }
 
 pub struct ConflictResolver<'a> {
@@ -136,6 +47,11 @@ impl<'a> ConflictResolver<'a> {
         r"(?ms)^(?:```)?[{<|]{1,3}patched_code[|>}]{1,3}$\n";
     const REGEXP_PATCHED_CODE_END: &'static str =
         r"(?ms)^[{<|/]{1,4}patched_code[|>}]{1,3}(?:```)?$";
+
+    pub fn patched_code_markers() -> PatchedCodeMarkers {
+        PatchedCodeMarkers::new(Self::PATCHED_CODE_START, Self::PATCHED_CODE_END)
+    }
+
     pub fn new(
         config: &'a Config,
         git_diff: Option<String>,
@@ -240,7 +156,16 @@ impl<'a> ConflictResolver<'a> {
                 if conflict.commit_type == CommitType::Clean && !endpoint.primary {
                     continue;
                 }
-                let client = ApiClient::new(endpoint.clone(), self.lmdb_cache.clone());
+                let client = ApiClient::with_markers(
+                    endpoint.clone(),
+                    self.lmdb_cache.clone(),
+                    Self::patched_code_markers(),
+                )
+                .with_user_agent(concat!(
+                    env!("CARGO_PKG_NAME"),
+                    "/",
+                    env!("CARGO_PKG_VERSION")
+                ));
                 let use_backticks = endpoint.use_backticks;
                 let message = self.create_message(&patch, &code, use_backticks);
                 let git_diff = self.create_git_diff(conflict, use_backticks);
@@ -528,11 +453,8 @@ impl<'a> ConflictResolver<'a> {
                         if !found_context {
                             log::warn!("Skipping {} - doesn't start with head context", model);
                             let len = conflict.head_context.len().min(resolved_string.len());
-                            let diff = ConflictResolver::create_diff(
-                                &conflict.head_context,
-                                &resolved_string[..len],
-                                1,
-                            );
+                            let diff =
+                                create_diff(&conflict.head_context, &resolved_string[..len], 1);
                             log::info!("HeadContextDiff:\n{}", diff);
                             record_error(&model, beam == 0 && multi == 0);
                             continue;
@@ -555,7 +477,7 @@ impl<'a> ConflictResolver<'a> {
                         }
                         if !found_context {
                             log::warn!("Skipping {} - doesn't end with tail context", model);
-                            let diff = ConflictResolver::create_diff(
+                            let diff = create_diff(
                                 &resolved_string[resolved_string
                                     .len()
                                     .saturating_sub(leading_tail_context.len())..],
@@ -907,16 +829,6 @@ static inline struct feat *get_special_something(double option, struct device *d
             code_str = format!("{}\n{}\n{}", Self::BACKTICK, code_str, Self::BACKTICK);
         }
         format!("{}\n\n{}\n", patch_str, code_str)
-    }
-
-    pub fn create_diff(base: &str, remote: &str, patch_context_lines: u32) -> String {
-        use similar::{Algorithm, TextDiff};
-        let diff = TextDiff::configure()
-            .algorithm(Algorithm::Histogram)
-            .diff_lines(base, remote);
-        diff.unified_diff()
-            .context_radius(patch_context_lines as usize)
-            .to_string()
     }
 
     /// Parse the API response into 3 solutions

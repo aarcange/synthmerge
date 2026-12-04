@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later OR AGPL-3.0-or-later
 // Copyright (C) 2025  Red Hat, Inc.
 
-use crate::api_client::ApiClient;
-use crate::config::{Config, EndpointConfig, EndpointTypeConfig};
-use crate::conflict_resolver::{Conflict, ResolvedConflict};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use synthcore::conflict::{Conflict, ResolvedConflict};
+use synthllm::api_client::ApiClient;
+use synthllm::config::{Config, EndpointConfig, EndpointTypeConfig};
 use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

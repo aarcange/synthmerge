@@ -1,27 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later OR AGPL-3.0-or-later
 // Copyright (C) 2025-2026  Red Hat, Inc.
 
-use crate::config::Config;
 use crate::conflict_resolver::ConflictResolver;
-use crate::git_utils::{ContextLines, GitUtils, ResolutionMode};
 use anyhow::Result;
 use clap::Parser;
+use synthcore::git_utils::{ContextLines, GitUtils, ResolutionMode};
+use synthllm::config::Config;
 
-mod api_client;
-mod config;
 mod conflict_resolver;
-mod fast_search;
-mod gcp_auth;
-mod git_command;
-mod git_utils;
-mod hunk;
-mod lmdb_cache;
-mod lmdb_cache_main;
-mod logger;
-mod patch_locator;
-mod prob;
-mod sse_parser;
-mod stream_accumulator;
 #[cfg(feature = "telemetry")]
 mod telemetry;
 
@@ -42,12 +28,12 @@ impl Args {
 
 fn import_cache(args: &Args) -> Result<bool> {
     if let Some(import_path) = &args.import_cache {
-        use crate::lmdb_cache_main;
+        use synthcore::lmdb_cache_main;
         let cache_path = args
             .get_cache_path()
             .ok_or_else(|| anyhow::anyhow!("Cache must be enabled to import cache"))?;
         let cache = lmdb_cache_main::create_from_path(&cache_path, false)?;
-        cache.import_from_path(import_path)?;
+        lmdb_cache_main::import_into(&cache, import_path)?;
         println!("Cache imported successfully.");
         return Ok(true);
     }
@@ -56,7 +42,7 @@ fn import_cache(args: &Args) -> Result<bool> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    logger::log_init();
+    synthllm::logger::log_init();
     // clap std::process::exit(2) on error
     let args = Args::parse();
 
@@ -97,6 +83,7 @@ async fn main() -> Result<()> {
         args.retries as usize,
         args.continue_op,
         args.allow_empty,
+        env!("CARGO_PKG_NAME"),
     );
 
     // Try to cherry-pick with diff3 mode

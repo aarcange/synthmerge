@@ -25,8 +25,8 @@ pub trait PatchLocatorCache {
 }
 
 pub struct LmdbCacheImpl {
-    pub(crate) lmdb_env: lmdb::Environment,
-    pub(crate) lmdb_db: lmdb::Database,
+    pub lmdb_env: lmdb::Environment,
+    pub lmdb_db: lmdb::Database,
     overwrite: bool,
 }
 
@@ -96,7 +96,7 @@ impl LmdbCacheImpl {
             .map(|data| String::from_utf8_lossy(&data).to_string())
     }
 
-    pub(crate) fn create_env_internal(path: &str, readonly: bool) -> Result<lmdb::Environment> {
+    pub fn create_env_internal(path: &str, readonly: bool) -> Result<lmdb::Environment> {
         let dir = Path::new(path);
         let mut flags = lmdb::EnvironmentFlags::NO_META_SYNC | lmdb::EnvironmentFlags::NO_TLS;
         if readonly {
@@ -132,7 +132,7 @@ impl LmdbCacheImpl {
         Ok(db)
     }
 
-    fn create_from_path(name: Option<&str>, path: &str, overwrite: bool) -> Result<Self> {
+    pub fn create_from_path(name: Option<&str>, path: &str, overwrite: bool) -> Result<Self> {
         let expanded = shellexpand::full(path)?;
         let env = Self::create_env(&expanded)?;
         let db = Self::create_db(&env, name)?;

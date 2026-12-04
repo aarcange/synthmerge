@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later OR AGPL-3.0-or-later
 // Copyright (C) 2025  Red Hat, Inc.
 
-use crate::conflict_resolver::ConflictResolver;
+use crate::markers::PatchedCodeMarkers;
 use serde_json::Value;
 
 /// Calculate the response logprob from the token logprobs
 ///
 /// If no logprobs are available, returns None
-pub fn logprob(json: &Value, perplexity: &mut Vec<String>) -> Option<f64> {
+pub fn logprob(
+    json: &Value,
+    perplexity: &mut Vec<String>,
+    markers: &PatchedCodeMarkers,
+) -> Option<f64> {
     // Check if logprobs exist in the response
     let logprobs = json
         .get("choices")
@@ -37,9 +41,9 @@ pub fn logprob(json: &Value, perplexity: &mut Vec<String>) -> Option<f64> {
         all_tokens.push_str(token);
     }
 
-    // Find the positions of PATCHED_CODE_START and PATCHED_CODE_END
-    let patched_code_start = &format!("{}\n", ConflictResolver::PATCHED_CODE_START);
-    let patched_code_end = ConflictResolver::PATCHED_CODE_END;
+    // Find the positions of the marker pair
+    let patched_code_start = &format!("{}\n", markers.start);
+    let patched_code_end = markers.end.as_str();
     let start_pos = all_tokens.find(patched_code_start)? + patched_code_start.len();
     let end_pos = all_tokens[start_pos..].find(patched_code_end)? + start_pos;
 
@@ -189,6 +193,7 @@ mod tests {
 
     #[test]
     fn test_logprob_with_logprobs() {
+        let markers = PatchedCodeMarkers::default();
         let json_str = &format!(
             r#"{{
             "choices": [
@@ -216,13 +221,12 @@ mod tests {
                 }}
             ]
         }}"#,
-            &ConflictResolver::PATCHED_CODE_START,
-            &ConflictResolver::PATCHED_CODE_END
+            markers.start, markers.end
         );
 
         let json: Value = serde_json::from_str(json_str).unwrap();
         let mut perplexity = Vec::<String>::new();
-        let prob = logprob(&json, &mut perplexity);
+        let prob = logprob(&json, &mut perplexity, &markers);
         assert!(prob.is_some());
         assert!(
             prob.unwrap() == -2.0,
@@ -245,7 +249,8 @@ mod tests {
 
         let json: Value = serde_json::from_str(json_str).unwrap();
         let mut perplexity = Vec::<String>::new();
-        let prob = logprob(&json, &mut perplexity);
+        let markers = PatchedCodeMarkers::default();
+        let prob = logprob(&json, &mut perplexity, &markers);
         assert!(prob.is_none());
     }
 
@@ -263,7 +268,8 @@ mod tests {
 
         let json: Value = serde_json::from_str(json_str).unwrap();
         let mut perplexity = Vec::<String>::new();
-        let prob = logprob(&json, &mut perplexity);
+        let markers = PatchedCodeMarkers::default();
+        let prob = logprob(&json, &mut perplexity, &markers);
         assert!(prob.is_none());
     }
 }

@@ -171,14 +171,12 @@ mod tests {
         // event:/id: lines, multi-byte UTF-8 and chunk boundaries that
         // split a line. Feeding the body byte by byte and in arbitrary
         // chunk sizes must produce identical results.
-        let body = format!(
-            ": keepalive\r\n\
+        let body = ": keepalive\r\n\
              event: message\r\n\
              id: 1\r\n\
              retry: 5000\r\n\
-             data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"h\u{e9}llo \u{1f980}\"}},\"finish_reason\":null}}]}}\r\n\r\n\
-             data:{{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n"
-        );
+             data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"h\u{e9}llo \u{1f980}\"},\"finish_reason\":null}]}\r\n\r\n\
+             data:{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
         let run = |chunk: usize| {
             let mut acc = StreamAccumulator::new(false);
             let mut parser = SseParser::default();

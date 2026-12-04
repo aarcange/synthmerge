@@ -5,8 +5,8 @@ use crate::config::{
     EndpointConfig, EndpointContextElement, EndpointContextLayout, EndpointGrammar, EndpointJson,
     EndpointTypeConfig, EndpointVariants,
 };
-use crate::conflict_resolver::ConflictResolver;
 use crate::lmdb_cache::{ApiCache, LmdbCacheImpl};
+use crate::markers::PatchedCodeMarkers;
 use crate::prob;
 use crate::sse_parser::SseParser;
 use crate::stream_accumulator::StreamAccumulator;
@@ -82,17 +82,39 @@ pub struct ApiClient {
     endpoint: EndpointConfig,
     client: reqwest::Client,
     lmdb_cache: Option<Arc<LmdbCacheImpl>>,
+    markers: PatchedCodeMarkers,
+    /// Product token sent as User-Agent ("name/version"), before the
+    /// optional user_agent_suffix.
+    user_agent: String,
 }
 
 impl ApiClient {
     pub fn new(endpoint: EndpointConfig, lmdb_cache: Option<Arc<LmdbCacheImpl>>) -> Self {
+        Self::with_markers(endpoint, lmdb_cache, PatchedCodeMarkers::default())
+    }
+
+    pub fn with_markers(
+        endpoint: EndpointConfig,
+        lmdb_cache: Option<Arc<LmdbCacheImpl>>,
+        markers: PatchedCodeMarkers,
+    ) -> Self {
         let client = Self::create_client(&endpoint);
 
         ApiClient {
             endpoint,
             client: client.expect("Failed to create client"),
             lmdb_cache,
+            markers,
+            user_agent: format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
         }
+    }
+
+    /// Override the User-Agent product token (e.g. "synthmerge/0.4.3")
+    /// so requests are attributed to the consumer program instead of
+    /// this crate. Fallback clients inherit it.
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = user_agent.into();
+        self
     }
 
     pub fn create_client(endpoint: &EndpointConfig) -> Result<reqwest::Client> {
@@ -152,7 +174,12 @@ impl ApiClient {
             Err(e) => e,
         };
         for (fallback_index, fallback) in self.endpoint.fallbacks.iter().enumerate() {
-            let client = ApiClient::new(fallback.clone(), self.lmdb_cache.clone());
+            let client = ApiClient::with_markers(
+                fallback.clone(),
+                self.lmdb_cache.clone(),
+                self.markers.clone(),
+            )
+            .with_user_agent(self.user_agent.clone());
             match client.query_endpoint(api_request).await {
                 Ok(response) => {
                     if !response.iter().flatten().all(Result::is_err) {
@@ -188,11 +215,11 @@ impl ApiClient {
     async fn create_headers(&self) -> Result<reqwest::header::HeaderMap> {
         let mut headers = reqwest::header::HeaderMap::new();
         if !self.endpoint.no_user_agent {
-            let user_agent = format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            let user_agent = &self.user_agent;
             let user_agent = if let Some(suffix) = &*self.endpoint.user_agent_suffix {
                 format!("{} ({})", user_agent, suffix)
             } else {
-                user_agent
+                user_agent.to_string()
             };
             headers.insert(
                 reqwest::header::USER_AGENT,
@@ -368,17 +395,14 @@ impl ApiClient {
             let (key, value) = match grammar {
                 EndpointGrammar::Gbnf => (
                     "grammar",
-                    serde_json::json!(format!(
-                        r#"root ::= "{}\n" .*"#,
-                        ConflictResolver::PATCHED_CODE_START
-                    )),
+                    serde_json::json!(format!(r#"root ::= "{}\n" .*"#, self.markers.start)),
                 ),
                 EndpointGrammar::Ebnf => (
                     "structured_outputs",
                     serde_json::json!({
                         "grammar": format!(
                             r#"root ::= "{}\n" [^]*"#,
-                            ConflictResolver::PATCHED_CODE_START
+                            self.markers.start
                         ),
                     }),
                 ),
@@ -516,7 +540,7 @@ impl ApiClient {
                 let logprob = if perplexity_search.is_some() {
                     None
                 } else {
-                    prob::logprob(&json_response, perplexity)
+                    prob::logprob(&json_response, perplexity, &self.markers)
                 };
 
                 let input_tokens = json_response
@@ -687,7 +711,7 @@ impl ApiClient {
                     })?;
 
                 let mut perplexity = Vec::<String>::new();
-                let logprob = prob::logprob(&json_response, &mut perplexity);
+                let logprob = prob::logprob(&json_response, &mut perplexity, &self.markers);
 
                 let input_tokens = json_response
                     .get("usage")
@@ -900,9 +924,9 @@ impl ApiClient {
                         Ok(ApiResponseEntry {
                             response: format!(
                                 "{}\n{}{}",
-                                ConflictResolver::PATCHED_CODE_START,
+                                self.endpoint_markers_start(),
                                 s.0?,
-                                ConflictResolver::PATCHED_CODE_END
+                                self.endpoint_markers_end()
                             ),
                             logprob: s.1.ok(),
                             input_tokens: None,
@@ -1166,6 +1190,14 @@ impl ApiClient {
             c.downcast_ref::<reqwest::Error>()
                 .is_some_and(reqwest::Error::is_decode)
         })
+    }
+
+    fn endpoint_markers_start(&self) -> &str {
+        &self.markers.start
+    }
+
+    fn endpoint_markers_end(&self) -> &str {
+        &self.markers.end
     }
 }
 

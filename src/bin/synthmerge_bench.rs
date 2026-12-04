@@ -4,10 +4,10 @@
 use anyhow::Context;
 use anyhow::Result;
 use clap::Parser;
+use synthllm::config::Config;
+use synthllm::logger::log_init;
 use synthmerge::bench::Bench;
 use synthmerge::bench_args::BenchArgs;
-use synthmerge::config::Config;
-use synthmerge::logger::log_init;
 
 #[tokio::main]
 async fn main() -> Result<()> {

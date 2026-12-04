@@ -2,15 +2,17 @@
 // Copyright (C) 2025-2026  Red Hat, Inc.
 
 use crate::bench_args::BenchArgs;
-use crate::config::{Config, EndpointTypeConfig};
-use crate::conflict_resolver::{Conflict, ConflictResolver};
-use crate::git_utils::{ContextLines, GitUtils};
-use crate::prob::logprob_to_prob;
+use crate::conflict_resolver::ConflictResolver;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::Path;
+use synthcore::conflict::Conflict;
+use synthcore::diff::create_diff;
+use synthcore::git_utils::{ContextLines, GitUtils};
+use synthllm::config::{Config, EndpointTypeConfig};
+use synthllm::prob::logprob_to_prob;
 
 #[derive(Debug)]
 pub struct TestEntry {
@@ -495,11 +497,7 @@ impl Bench {
         if resolved_version == patched_code {
             None
         } else {
-            Some(ConflictResolver::create_diff(
-                resolved_version,
-                patched_code,
-                1,
-            ))
+            Some(create_diff(resolved_version, patched_code, 1))
         }
     }
 
@@ -883,7 +881,7 @@ impl Bench {
         }
         let nr_tail_context_lines = line_count;
         let patch = if create_patch {
-            ConflictResolver::create_diff(
+            create_diff(
                 &base_lines.join(""),
                 &remote_lines.join(""),
                 patch_context_lines,

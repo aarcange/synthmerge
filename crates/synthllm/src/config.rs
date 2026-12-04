@@ -197,7 +197,16 @@ impl Config {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
 
-        let mut config: Config = serde_yaml::from_str(&contents)
+        Self::load_from_str(&contents, path)
+    }
+
+    /// Parse and validate a configuration from a string.
+    ///
+    /// `path` is used only for diagnostics. Accepting a string lets
+    /// integration tests run the exact same validation against embedded
+    /// fixtures (e.g. the shipped `synthmerge.yaml`).
+    pub fn load_from_str(contents: &str, path: &Path) -> Result<Self> {
+        let mut config: Config = serde_yaml::from_str(contents)
             .with_context(|| format!("Failed to parse config file as YAML: {}", path.display()))?;
 
         if config.endpoints.is_empty() {
@@ -536,35 +545,123 @@ mod tests {
     }
 
     #[test]
-    fn test_config_loading() {
-        let config_yaml = include_str!(concat!("../", env!("CARGO_PKG_NAME"), ".yaml"));
-        let config: Config = serde_yaml::from_str(config_yaml).unwrap();
-        assert_eq!(config.endpoints.len(), 14);
-        assert_eq!(config.endpoints[0].name, "Gemini 4 Carbon");
-        assert_eq!(config.endpoints[1].name, "Gemini 3.8 Flash");
-        assert_eq!(
-            config.endpoints[1].fallbacks[0].name,
-            "fallback Gemini 3.7 Flash"
-        );
-        assert_eq!(config.endpoints[1].fallbacks.len(), 1);
-        assert_eq!(config.endpoints[2].name, "gpt-6.1-sol");
-        assert_eq!(
-            config.endpoints[2].fallbacks[0].name,
-            "fallback gpt-5.6-sol"
-        );
-        assert_eq!(config.endpoints[2].fallbacks[1].name, "fallback gpt-5.5");
-        assert_eq!(config.endpoints[2].fallbacks.len(), 2);
-        assert_eq!(config.endpoints[3].name, "gpt-5.5");
-        assert_eq!(config.endpoints[4].name, "Claude Opus 5.5");
-        assert_eq!(config.endpoints[5].name, "Vertex Claude Opus 5");
-        assert_eq!(config.endpoints[6].name, "Claude Sonnet 5");
-        assert_eq!(config.endpoints[7].name, "Vertex Claude Sonnet 5");
-        assert_eq!(config.endpoints[8].name, "Vertex Gateway Claude Sonnet 4.0");
-        assert_eq!(config.endpoints[9].name, "vllm");
-        assert_eq!(config.endpoints[10].name, "llama.cpp vulkan minimal");
-        assert_eq!(config.endpoints[11].name, "llama.cpp vulkan");
-        assert_eq!(config.endpoints[12].name, "llama.cpp vulkan no_chat");
-        assert_eq!(config.endpoints[13].name, "Patchpal AI");
+    fn test_config_loading_minimal() {
+        // The full shipped example config is validated by the
+        // synthmerge unit test in synthmerge/src/lib.rs
+        // since that file belongs to the synthmerge crate. Here we only
+        // check that Config::load_from_str accepts a minimal but complete
+        // configuration and returns the parsed endpoints.
+        let yaml = r#"
+endpoints:
+  - name: one
+    url: https://example.com/v1
+    type: openai
+    variants:
+      - name: v1
+        json:
+          temperature: 0.2
+      - name: v2
+        json:
+          temperature: 0.7
+  - name: two
+    url: https://example.com/anthropic
+    type: anthropic
+  - name: three
+    url: https://example.com/patchpal
+    type: patchpal
+    n_beams: 5
+"#;
+        let config = Config::load_from_str(yaml, Path::new("config.yaml")).unwrap();
+        assert_eq!(config.endpoints.len(), 3);
+        assert_eq!(config.endpoints[0].name, "one");
+        assert_eq!(config.endpoints[1].name, "two");
+        assert_eq!(config.endpoints[2].name, "three");
+        assert!(config.endpoints.iter().all(|e| e.primary));
+        match &config.endpoints[0].config {
+            EndpointTypeConfig::OpenAI { variants, .. } => {
+                let variants = variants.as_ref().unwrap();
+                assert_eq!(variants.len(), 2);
+                assert_eq!(variants[0].name.as_deref(), Some("v1"));
+                assert_eq!(variants[1].name.as_deref(), Some("v2"));
+            }
+            _ => panic!("expected OpenAI endpoint"),
+        }
+        match &config.endpoints[2].config {
+            EndpointTypeConfig::Patchpal { n_beams, .. } => assert_eq!(*n_beams, 5),
+            _ => panic!("expected Patchpal endpoint"),
+        }
+    }
+
+    #[test]
+    fn test_config_loading_empty_endpoints() {
+        let yaml = "endpoints: []\n";
+        let err = Config::load_from_str(yaml, Path::new("config.yaml")).unwrap_err();
+        assert!(err.to_string().contains("No endpoints configured"));
+    }
+
+    #[test]
+    fn test_config_loading_duplicate_name() {
+        let yaml = r#"
+endpoints:
+  - name: dup
+    url: https://example.com/1
+    type: openai
+  - name: dup
+    url: https://example.com/2
+    type: openai
+"#;
+        let err = Config::load_from_str(yaml, Path::new("config.yaml")).unwrap_err();
+        assert!(err.to_string().contains("duplicate name"));
+    }
+
+    #[test]
+    fn test_config_loading_bad_delay() {
+        let yaml = r#"
+endpoints:
+  - name: bad
+    url: https://example.com
+    type: openai
+    delay: 10000
+    max_delay: 100
+"#;
+        let err = Config::load_from_str(yaml, Path::new("config.yaml")).unwrap_err();
+        assert!(err.to_string().contains("max_delay"));
+    }
+
+    #[test]
+    fn test_config_loading_forbidden_chars_in_name() {
+        let yaml = r#"
+endpoints:
+  - name: "bad (name)"
+    url: https://example.com
+    type: openai
+"#;
+        let err = Config::load_from_str(yaml, Path::new("config.yaml")).unwrap_err();
+        assert!(err.to_string().contains("invalid name"));
+    }
+
+    #[test]
+    fn test_config_loading_fallbacks() {
+        let yaml = r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: openai
+    fallbacks:
+      - name: fallback one
+        url: https://example.com/1
+        type: openai
+      - name: fallback two
+        url: https://example.com/2
+        type: openai
+"#;
+        let config = Config::load_from_str(yaml, Path::new("config.yaml")).unwrap();
+        assert_eq!(config.endpoints.len(), 1);
+        let fallbacks = &config.endpoints[0].fallbacks;
+        assert_eq!(fallbacks.len(), 2);
+        assert_eq!(fallbacks[0].name, "fallback one");
+        assert_eq!(fallbacks[1].name, "fallback two");
+        assert!(fallbacks.iter().all(|f| f.primary));
     }
 
     #[test]
@@ -671,6 +768,253 @@ read_timeout: 1000
 "#,
         );
         assert!(Config::validate_endpoint(&endpoint, 0, Path::new("test.yaml")).is_err());
+    }
+
+    fn load_err(yaml: &str) -> anyhow::Error {
+        Config::load_from_str(yaml, Path::new("config.yaml")).expect_err("config must fail")
+    }
+
+    #[test]
+    fn test_config_loading_complete_example() {
+        let yaml = r#"
+endpoints:
+  - name: openai
+    url: https://example.com/v1/chat/completions
+    type: openai
+    primary: true
+    headers:
+      x-custom: "yes"
+    json:
+      model: example
+      temperature: 0.2
+    context:
+      no_diff: true
+    variants:
+      - name: fast
+        json:
+          top_p: 0.9
+      - name: thorough
+        context:
+          no_training: true
+    fallbacks:
+      - name: fallback
+        url: https://example.com/v1/chat/completions
+        type: openai
+        primary: true
+  - name: anthropic
+    url: https://example.com/v1/messages
+    type: anthropic
+    x_api_key_file: "~/.keys/anthropic.api-key"
+    json:
+      max_tokens: 1024
+    headers:
+      anthropic-version: "2023-06-01"
+  - name: patchpal
+    url: https://example.com/v1
+    type: patchpal
+    n_beams: 5
+"#;
+        let config = Config::load_from_str(yaml, Path::new("config.yaml")).unwrap();
+        let endpoints = config.get_all_endpoints();
+        assert_eq!(endpoints.len(), 3);
+
+        assert_eq!(endpoints[0].name, "openai");
+        assert!(endpoints[0].primary);
+        assert_eq!(endpoints[0].fallbacks.len(), 1);
+        assert_eq!(endpoints[0].fallbacks[0].name, "fallback");
+        assert!(endpoints[0].fallbacks[0].primary);
+        match &endpoints[0].config {
+            EndpointTypeConfig::OpenAI {
+                variants,
+                no_chat,
+                grammar,
+            } => {
+                let variants = variants.as_ref().expect("variants");
+                assert_eq!(variants.len(), 2);
+                assert_eq!(variants[0].name.as_deref(), Some("fast"));
+                assert_eq!(variants[1].name.as_deref(), Some("thorough"));
+                assert!(!no_chat);
+                assert!(grammar.is_none());
+            }
+            _ => panic!("expected OpenAI endpoint"),
+        }
+        match &endpoints[1].config {
+            EndpointTypeConfig::Anthropic { variants } => assert!(variants.is_none()),
+            _ => panic!("expected Anthropic endpoint"),
+        }
+        match &endpoints[2].config {
+            EndpointTypeConfig::Patchpal { n_beams, .. } => assert_eq!(*n_beams, 5),
+            _ => panic!("expected Patchpal endpoint"),
+        }
+    }
+
+    #[test]
+    fn test_duplicate_fallback_name_rejected() {
+        let yaml = r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: openai
+    fallbacks:
+      - name: fallback
+        url: https://example.com/1
+        type: openai
+      - name: fallback
+        url: https://example.com/2
+        type: openai
+"#;
+        let err = load_err(yaml);
+        assert!(err.to_string().contains("duplicate fallback name"), "{err}");
+    }
+
+    #[test]
+    fn test_forbidden_chars_in_variant_name_rejected() {
+        let yaml = r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: openai
+    variants:
+      - name: "bad (variant)"
+"#;
+        let err = load_err(yaml);
+        assert!(err.to_string().contains("invalid variant name"), "{err}");
+    }
+
+    #[test]
+    fn test_duplicate_variant_name_rejected() {
+        let yaml = r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: openai
+    variants:
+      - name: v
+      - name: v
+"#;
+        let err = load_err(yaml);
+        assert!(err.to_string().contains("duplicate variant name"), "{err}");
+    }
+
+    #[test]
+    fn test_duplicate_json_key_between_endpoint_and_variant_rejected() {
+        let yaml = r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: openai
+    json:
+      model: shared
+    variants:
+      - name: v
+        json:
+          model: shadowed
+"#;
+        let err = load_err(yaml);
+        assert!(err.to_string().contains("duplicate key"), "{err}");
+    }
+
+    #[test]
+    fn test_conflicting_context_field_rejected() {
+        let yaml = r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: openai
+    context:
+      no_diff: true
+    variants:
+      - name: v
+        context:
+          no_diff: true
+"#;
+        let err = load_err(yaml);
+        assert!(err.to_string().contains("no_diff"), "{err}");
+    }
+
+    #[test]
+    fn test_nested_fallbacks_rejected() {
+        let yaml = r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: openai
+    fallbacks:
+      - name: f1
+        url: https://example.com/1
+        type: openai
+        fallbacks:
+          - name: f2
+            url: https://example.com/2
+            type: openai
+"#;
+        let err = load_err(yaml);
+        assert!(err.to_string().contains("nested fallbacks"), "{err}");
+    }
+
+    #[test]
+    fn test_primary_and_non_primary_fallback_rejected() {
+        // Only the fallback `f1` sets `primary: true`, so the "all
+        // primary" default is not applied and `main` stays non-primary:
+        // the validator must reject the mismatch.
+        let yaml = r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: openai
+    fallbacks:
+      - name: f1
+        url: https://example.com/1
+        type: openai
+        primary: true
+"#;
+        let err = load_err(yaml);
+        assert!(
+            err.to_string().contains("primary") && err.to_string().contains("primary is"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_user_agent_suffix_without_user_agent_rejected() {
+        let yaml = r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: openai
+    no_user_agent: true
+    user_agent_suffix: " (+partner)"
+"#;
+        let err = load_err(yaml);
+        assert!(err.to_string().contains("user_agent_suffix"), "{err}");
+    }
+
+    #[test]
+    fn test_custom_user_agent_header_rejected() {
+        let yaml = r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: openai
+    headers:
+      user-agent: "custom"
+"#;
+        let err = load_err(yaml);
+        assert!(err.to_string().contains("user-agent"), "{err}");
+    }
+
+    #[test]
+    fn test_api_key_and_gcp_service_account_mutually_exclusive() {
+        let yaml = r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: anthropic
+    api_key_file: "~/.keys/api"
+    gcp_service_account_file: "~/.keys/gcp"
+"#;
+        let err = load_err(yaml);
+        assert!(err.to_string().contains("api_key_file"), "{err}");
     }
 }
 

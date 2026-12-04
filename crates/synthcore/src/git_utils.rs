@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later OR AGPL-3.0-or-later
 // Copyright (C) 2025-2026  Red Hat, Inc.
 
-use crate::conflict_resolver::{CommitType, Conflict, ConflictResolver, ResolvedConflict};
+use crate::conflict::{CommitType, Conflict, ResolvedConflict};
+use crate::diff::create_diff;
 use crate::git_command::GitCommand;
-use crate::lmdb_cache::{LmdbCacheImpl, PatchLocatorCache};
 use crate::patch_locator::PatchLocator;
-use crate::prob;
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,6 +13,8 @@ use std::fs::{OpenOptions, Permissions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use synthllm::lmdb_cache::{LmdbCacheImpl, PatchLocatorCache};
+use synthllm::prob;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ContextLines {
@@ -60,7 +61,7 @@ pub struct GitUtils {
     blob_cache: HashMap<String, Arc<String>>,
     lmdb_cache: Option<Arc<LmdbCacheImpl>>,
     resolution_mode: ResolutionMode,
-    pub(crate) retries: usize,
+    pub retries: usize,
     max_retries: usize,
     continue_op: bool,
     allow_empty: bool,
@@ -82,6 +83,8 @@ impl GitUtils {
 
     const DEFAULT_MARKER_SIZE: usize = 7;
 
+    // https://github.com/rust-lang/rust-clippy/issues/1576
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         context_lines: ContextLines,
         cache_path: Option<String>,
@@ -90,7 +93,9 @@ impl GitUtils {
         max_retries: usize,
         continue_op: bool,
         allow_empty: bool,
+        program_name: impl Into<String>,
     ) -> Self {
+        let program_name = program_name.into();
         let git_root = Self::get_git_root_uncached().expect("Failed to get git root directory");
         let git_dir = Self::get_git_dir_uncached().expect("Failed to get git directory");
         let lmdb_cache = cache_path.map(|path| {
@@ -99,11 +104,11 @@ impl GitUtils {
                     .expect("Failed to create API cache"),
             )
         });
-        let synthmerge_name = env!("CARGO_PKG_NAME")
+        let synthmerge_name = program_name
             .chars()
             .map(|c| c.to_ascii_uppercase())
             .take(1)
-            .chain(env!("CARGO_PKG_NAME").chars().skip(1))
+            .chain(program_name.chars().skip(1))
             .collect::<String>();
         GitUtils {
             context_lines,
@@ -350,13 +355,13 @@ impl GitUtils {
                     let (_, merged_remote_content) =
                         remove_conflict_markers(ConflictMarkerMode::Remote)?;
 
-                    let clean_diff = Arc::new(ConflictResolver::create_diff(
+                    let clean_diff = Arc::new(create_diff(
                         &local_content,
                         &merged_local_content,
                         self.context_lines.patch_context_lines,
                     ));
                     let conflict_diff = if true {
-                        Arc::new(ConflictResolver::create_diff(
+                        Arc::new(create_diff(
                             &merged_base_content,
                             &merged_remote_content,
                             self.context_lines.patch_context_lines,
@@ -608,7 +613,7 @@ impl GitUtils {
     ) -> String {
         let base_with_context = format!("{}{}{}", head_context, base, tail_context);
         let remote_with_context = format!("{}{}{}", head_context, remote, tail_context);
-        ConflictResolver::create_diff(
+        create_diff(
             &base_with_context,
             &remote_with_context,
             patch_context_lines,
@@ -723,7 +728,7 @@ impl GitUtils {
             &remote,
             self.context_lines.patch_context_lines,
         );
-        let conflict_raw_patch = Some(ConflictResolver::create_diff(&base, &remote, u32::MAX));
+        let conflict_raw_patch = Some(create_diff(&base, &remote, u32::MAX));
 
         Ok(Conflict {
             conflict_code,
