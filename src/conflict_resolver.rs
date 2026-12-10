@@ -30,7 +30,7 @@ pub struct ConflictResolver<'a> {
 }
 
 impl<'a> ConflictResolver<'a> {
-    const BACKTICK: &'static str = "```";
+    const FENCE: &'static str = "```";
     const DIFF_START: &'static str = "<|diff|>";
     const DIFF_END: &'static str = "<|/diff|>";
     const PATCH_START: &'static str = "<|patch|>";
@@ -582,10 +582,9 @@ impl<'a> ConflictResolver<'a> {
                 diff_end = Self::DIFF_END,
             );
             let diff_block = format!(
-                "{}\n{}\n{}",
-                Self::BACKTICK,
-                inner_diff_block,
-                Self::BACKTICK
+                "{fence}\n{inner_diff_block}\n{fence}",
+                fence = Self::FENCE,
+                inner_diff_block = inner_diff_block,
             );
             format!(
                 r#"The PATCH originates from the DIFF between {diff_start}{diff_end}.
@@ -628,10 +627,9 @@ impl<'a> ConflictResolver<'a> {
             code_snippets_end = Self::CODE_SNIPPETS_END,
         );
         let code_snippets_block = format!(
-            "{}\n{}\n{}",
-            Self::BACKTICK,
-            inner_code_snippets_block,
-            Self::BACKTICK
+            "{fence}\n{inner_code_snippets_block}\n{fence}",
+            fence = Self::FENCE,
+            inner_code_snippets_block = inner_code_snippets_block,
         );
 
         Some(format!(
@@ -653,10 +651,9 @@ impl<'a> ConflictResolver<'a> {
             diff_end = Self::DIFF_END,
         );
         let diff_block = format!(
-            "{}\n{}\n{}",
-            Self::BACKTICK,
-            inner_diff_block,
-            Self::BACKTICK
+            "{fence}\n{inner_diff_block}\n{fence}",
+            fence = Self::FENCE,
+            inner_diff_block = inner_diff_block,
         );
         format!(
             r#"The DIFF for {file_path} is between {diff_start}{diff_end}.
@@ -790,13 +787,11 @@ static inline struct feat *get_special_something(double option, struct device *d
             patched_code_end = Self::PATCHED_CODE_END,
         );
 
-        let patch_block = format!("{}\n{}\n{}", Self::BACKTICK, patch_block, Self::BACKTICK);
-        let code_block = format!("{}\n{}\n{}", Self::BACKTICK, code_block, Self::BACKTICK);
+        let patch_block = format!("{fence}\n{patch_block}\n{fence}", fence = Self::FENCE);
+        let code_block = format!("{fence}\n{code_block}\n{fence}", fence = Self::FENCE);
         let patched_code_block = format!(
-            "{}\n{}\n{}",
-            Self::BACKTICK,
-            patched_code_block,
-            Self::BACKTICK
+            "{fence}\n{patched_code_block}\n{fence}",
+            fence = Self::FENCE,
         );
 
         format!(
@@ -824,8 +819,8 @@ static inline struct feat *get_special_something(double option, struct device *d
             code_start = Self::CODE_START,
             code_end = Self::CODE_END,
         );
-        let patch_str = format!("{}\n{}\n{}", Self::BACKTICK, patch_str, Self::BACKTICK);
-        let code_str = format!("{}\n{}\n{}", Self::BACKTICK, code_str, Self::BACKTICK);
+        let patch_str = format!("{fence}\n{patch_str}\n{fence}", fence = Self::FENCE);
+        let code_str = format!("{fence}\n{code_str}\n{fence}", fence = Self::FENCE);
         format!("{}\n\n{}\n", patch_str, code_str)
     }
 
