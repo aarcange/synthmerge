@@ -656,51 +656,53 @@ impl Bench {
 
             let deduplicated_conflicts = GitUtils::deduplicate_conflicts_vibe(&resolved_conflicts);
 
-            let ai_consensus_model = "AI consensus".to_string();
-            let ai_consensus_result = if deduplicated_conflicts.is_empty() {
-                TestResult {
-                    entry_index: i,
-                    model: ai_consensus_model,
-                    correct: false,
-                    correct_aligned: false,
-                    correct_stripped: false,
-                    duration: 0.0,
-                    input_tokens: None,
-                    output_tokens: None,
-                    logprob: None,
-                    failed_patched_code: None,
-                    error: true,
-                    patch_commit_hash: entry.patch_commit_hash.clone(),
-                    code_commit_hash: entry.code_commit_hash.clone(),
-                }
-            } else {
-                let first_conflict = &deduplicated_conflicts[0];
-                for dedup_conflict in &first_conflict.deduplicated_conflicts {
-                    ai_consensus_model_names
-                        .insert((dedup_conflict.endpoint_index, dedup_conflict.model.clone()));
-                }
-                TestResult {
-                    entry_index: i,
-                    model: ai_consensus_model,
-                    correct: first_conflict.resolved_version == entry.patched_code,
-                    correct_aligned: self
-                        .aligned(&first_conflict.resolved_version, &entry.patched_code),
-                    correct_stripped: self
-                        .stripped(&first_conflict.resolved_version, &entry.patched_code),
-                    duration: first_conflict.duration,
-                    input_tokens: first_conflict.input_tokens,
-                    output_tokens: first_conflict.output_tokens,
-                    logprob: first_conflict.logprob,
-                    failed_patched_code: Self::generate_failed_patched_code(
-                        &first_conflict.resolved_version,
-                        &entry.patched_code,
-                    ),
-                    error: false,
-                    patch_commit_hash: entry.patch_commit_hash.clone(),
-                    code_commit_hash: entry.code_commit_hash.clone(),
-                }
-            };
-            self.results.push(ai_consensus_result);
+            if model_names.len() > 1 {
+                let ai_consensus_model = "AI consensus".to_string();
+                let ai_consensus_result = if deduplicated_conflicts.is_empty() {
+                    TestResult {
+                        entry_index: i,
+                        model: ai_consensus_model,
+                        correct: false,
+                        correct_aligned: false,
+                        correct_stripped: false,
+                        duration: 0.0,
+                        input_tokens: None,
+                        output_tokens: None,
+                        logprob: None,
+                        failed_patched_code: None,
+                        error: true,
+                        patch_commit_hash: entry.patch_commit_hash.clone(),
+                        code_commit_hash: entry.code_commit_hash.clone(),
+                    }
+                } else {
+                    let first_conflict = &deduplicated_conflicts[0];
+                    for dedup_conflict in &first_conflict.deduplicated_conflicts {
+                        ai_consensus_model_names
+                            .insert((dedup_conflict.endpoint_index, dedup_conflict.model.clone()));
+                    }
+                    TestResult {
+                        entry_index: i,
+                        model: ai_consensus_model,
+                        correct: first_conflict.resolved_version == entry.patched_code,
+                        correct_aligned: self
+                            .aligned(&first_conflict.resolved_version, &entry.patched_code),
+                        correct_stripped: self
+                            .stripped(&first_conflict.resolved_version, &entry.patched_code),
+                        duration: first_conflict.duration,
+                        input_tokens: first_conflict.input_tokens,
+                        output_tokens: first_conflict.output_tokens,
+                        logprob: first_conflict.logprob,
+                        failed_patched_code: Self::generate_failed_patched_code(
+                            &first_conflict.resolved_version,
+                            &entry.patched_code,
+                        ),
+                        error: false,
+                        patch_commit_hash: entry.patch_commit_hash.clone(),
+                        code_commit_hash: entry.code_commit_hash.clone(),
+                    }
+                };
+                self.results.push(ai_consensus_result);
+            }
 
             modified = true;
             if let Ok(exit_code) = rx.try_recv() {
@@ -737,12 +739,14 @@ impl Bench {
         }
 
         sorted_model_names.sort_by_key(|a| a.0);
-        let ai_consensus_model = sorted_model_names
-            .iter()
-            .map(|(_, model)| model.as_str())
-            .collect::<Vec<_>>()
-            .join(" + ");
-        println!("AI Consensus: {}", ai_consensus_model);
+        if !sorted_model_names.is_empty() {
+            let ai_consensus_model = sorted_model_names
+                .iter()
+                .map(|(_, model)| model.as_str())
+                .collect::<Vec<_>>()
+                .join(" + ");
+            println!("AI Consensus: {}", ai_consensus_model);
+        }
 
         Ok(())
     }
