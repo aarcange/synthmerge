@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn test_logprob_with_logprobs() {
-        let markers = PatchedCodeMarkers::default();
+        let markers = PatchedCodeMarkers::new("<|TEST_START|>", "<|/TEST_END|>");
         let json_str = &format!(
             r#"{{
             "choices": [
@@ -249,7 +249,7 @@ mod tests {
 
         let json: Value = serde_json::from_str(json_str).unwrap();
         let mut perplexity = Vec::<String>::new();
-        let markers = PatchedCodeMarkers::default();
+        let markers = PatchedCodeMarkers::new("<|TEST_START|>", "<|/TEST_END|>");
         let prob = logprob(&json, &mut perplexity, &markers);
         assert!(prob.is_none());
     }
@@ -268,7 +268,7 @@ mod tests {
 
         let json: Value = serde_json::from_str(json_str).unwrap();
         let mut perplexity = Vec::<String>::new();
-        let markers = PatchedCodeMarkers::default();
+        let markers = PatchedCodeMarkers::new("<|TEST_START|>", "<|/TEST_END|>");
         let prob = logprob(&json, &mut perplexity, &markers);
         assert!(prob.is_none());
     }

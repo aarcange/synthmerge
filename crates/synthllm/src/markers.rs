@@ -21,15 +21,6 @@ impl PatchedCodeMarkers {
     }
 }
 
-impl Default for PatchedCodeMarkers {
-    fn default() -> Self {
-        PatchedCodeMarkers {
-            start: "<|patched_code|>".to_string(),
-            end: "<|/patched_code|>".to_string(),
-        }
-    }
-}
-
 // Local Variables:
 // rust-format-on-save: t
 // End:

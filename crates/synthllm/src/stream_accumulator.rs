@@ -239,12 +239,19 @@ mod tests {
 
     #[test]
     fn test_openai_chat_stream_with_usage() {
+        let markers = PatchedCodeMarkers::new("<|TEST_START|>", "<|/TEST_END|>");
         let acc = acc_with(
             &[
                 r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
-                r#"{"id":"x","choices":[{"index":0,"delta":{"content":"<|patched_code|>\n"},"finish_reason":null}]}"#,
+                &format!(
+                    r#"{{"id":"x","choices":[{{"index":0,"delta":{{"content":"{}\n"}},"finish_reason":null}}]}}"#,
+                    markers.start
+                ),
                 r#"{"id":"x","choices":[{"index":0,"delta":{"content":"hello\n"},"finish_reason":null}]}"#,
-                r#"{"id":"x","choices":[{"index":0,"delta":{"content":"<|/patched_code|>"},"finish_reason":null}]}"#,
+                &format!(
+                    r#"{{"id":"x","choices":[{{"index":0,"delta":{{"content":"{}"}},"finish_reason":null}}]}}"#,
+                    markers.end
+                ),
                 r#"{"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
                 r#"{"id":"x","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#,
                 "[DONE]",
@@ -256,11 +263,7 @@ mod tests {
         assert_eq!(choice["finish_reason"], "stop");
         assert_eq!(
             choice["message"]["content"],
-            format!(
-                "{}\nhello\n{}",
-                PatchedCodeMarkers::default().start,
-                PatchedCodeMarkers::default().end
-            )
+            format!("{}\nhello\n{}", markers.start, markers.end)
         );
         assert_eq!(choice["message"]["role"], "assistant");
         assert_eq!(value["usage"]["prompt_tokens"], 10);
@@ -343,18 +346,17 @@ mod tests {
     fn test_openai_logprobs_usable_by_prob() {
         // The rebuilt JSON must still be understood by prob::logprob,
         // which relies on the patched code markers among the tokens.
+        let markers = PatchedCodeMarkers::new("<|TEST_START|>", "<|/TEST_END|>");
         let acc = acc_with(
             &[
                 &format!(
                     r#"{{"choices":[{{"index":0,"delta":{{"content":"{}\n"}},"finish_reason":null,"logprobs":{{"content":[{{"token":"{}\n","logprob":0.0}}]}}}}]}}"#,
-                    PatchedCodeMarkers::default().start,
-                    PatchedCodeMarkers::default().start
+                    markers.start, markers.start
                 ),
                 r#"{"choices":[{"index":0,"delta":{"content":"hello\n"},"finish_reason":null,"logprobs":{"content":[{"token":"hello\n","logprob":-0.5}]}}]}"#,
                 &format!(
                     r#"{{"choices":[{{"index":0,"delta":{{"content":"{}"}},"finish_reason":null,"logprobs":{{"content":[{{"token":"{}","logprob":-1.0}}]}}}}]}}"#,
-                    PatchedCodeMarkers::default().end,
-                    PatchedCodeMarkers::default().end
+                    markers.end, markers.end
                 ),
                 r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
             ],
@@ -362,7 +364,7 @@ mod tests {
         );
         let value = parse(&acc.finish().unwrap());
         let mut perplexity = Vec::<String>::new();
-        let logprob = prob::logprob(&value, &mut perplexity, &PatchedCodeMarkers::default());
+        let logprob = prob::logprob(&value, &mut perplexity, &markers);
         assert_eq!(logprob, Some(-0.5));
     }
 
@@ -395,6 +397,7 @@ mod tests {
         // signature and ends with a signature_delta carrying a
         // signature: the delta must be ignored without disturbing the
         // thinking contents or the text block that follows.
+        let markers = PatchedCodeMarkers::new("<|TEST_START|>", "<|/TEST_END|>");
         let acc = acc_with(
             &[
                 r#"{"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[],"usage":{"input_tokens":7,"output_tokens":1}}}"#,
@@ -405,12 +408,12 @@ mod tests {
                 r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
                 &format!(
                     r#"{{"type":"content_block_delta","index":1,"delta":{{"type":"text_delta","text":"{}\n"}}}}"#,
-                    PatchedCodeMarkers::default().start
+                    markers.start
                 ),
                 r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hello\n"}}"#,
                 &format!(
                     r#"{{"type":"content_block_delta","index":1,"delta":{{"type":"text_delta","text":"{}"}}}}"#,
-                    PatchedCodeMarkers::default().end
+                    markers.end
                 ),
                 r#"{"type":"content_block_stop","index":1}"#,
                 r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#,
@@ -426,11 +429,7 @@ mod tests {
         assert_eq!(blocks[0]["type"], "thinking");
         assert_eq!(blocks[0]["thinking"], "let me think");
         assert_eq!(blocks[1]["type"], "text");
-        let expected = format!(
-            "{}\nhello\n{}",
-            PatchedCodeMarkers::default().start,
-            PatchedCodeMarkers::default().end
-        );
+        let expected = format!("{}\nhello\n{}", markers.start, markers.end);
         assert_eq!(blocks[1]["text"], expected);
         // The handler extracts the text from the first block with
         // type == "text"; the thinking block at index 0 must not

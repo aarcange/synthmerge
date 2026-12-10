@@ -89,11 +89,7 @@ pub struct ApiClient {
 }
 
 impl ApiClient {
-    pub fn new(endpoint: EndpointConfig, lmdb_cache: Option<Arc<LmdbCacheImpl>>) -> Self {
-        Self::with_markers(endpoint, lmdb_cache, PatchedCodeMarkers::default())
-    }
-
-    pub fn with_markers(
+    pub fn new(
         endpoint: EndpointConfig,
         lmdb_cache: Option<Arc<LmdbCacheImpl>>,
         markers: PatchedCodeMarkers,
@@ -174,7 +170,7 @@ impl ApiClient {
             Err(e) => e,
         };
         for (fallback_index, fallback) in self.endpoint.fallbacks.iter().enumerate() {
-            let client = ApiClient::with_markers(
+            let client = ApiClient::new(
                 fallback.clone(),
                 self.lmdb_cache.clone(),
                 self.markers.clone(),

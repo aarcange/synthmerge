@@ -37,12 +37,12 @@ impl<'a> ConflictResolver<'a> {
     const PATCH_END: &'static str = "<|/patch|>";
     const CODE_START: &'static str = "<|code|>";
     const CODE_END: &'static str = "<|/code|>";
-    pub const PATCHED_CODE_START: &'static str = "<|patched_code|>";
-    pub const PATCHED_CODE_END: &'static str = "<|/patched_code|>";
     const CODE_SNIPPETS_START: &'static str = "<|code_snippets|>";
     const CODE_SNIPPETS_END: &'static str = "<|/code_snippets|>";
     const CODE_SNIPPET_START: &'static str = "<|code_snippet|>";
     const CODE_SNIPPET_END: &'static str = "<|/code_snippet|>";
+    const PATCHED_CODE_START: &'static str = "<|patched_code|>";
+    const PATCHED_CODE_END: &'static str = "<|/patched_code|>";
     const REGEXP_PATCHED_CODE_START: &'static str =
         r"(?ms)^(?:```)?[{<|]{1,3}patched_code[|>}]{1,3}$\n";
     const REGEXP_PATCHED_CODE_END: &'static str =
@@ -156,7 +156,7 @@ impl<'a> ConflictResolver<'a> {
                 if conflict.commit_type == CommitType::Clean && !endpoint.primary {
                     continue;
                 }
-                let client = ApiClient::with_markers(
+                let client = ApiClient::new(
                     endpoint.clone(),
                     self.lmdb_cache.clone(),
                     Self::patched_code_markers(),
