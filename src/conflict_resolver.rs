@@ -438,6 +438,21 @@ impl<'a> ConflictResolver<'a> {
                         let model = self.get_model_name_multi(endpoint, variant, beam, multi);
                         let mut resolved_version = resolved_string.to_string();
 
+                        // Strip a spurious leading newline if removing it makes
+                        // the resolved version match the head context. This
+                        // handles models that emit an extra '\n' after the
+                        // patched_code marker without breaking cases where the
+                        // head context legitimately starts with '\n'.
+                        if !resolved_version.starts_with(&conflict.head_context)
+                            && resolved_version.starts_with('\n')
+                            && resolved_version[1..].starts_with(&conflict.head_context)
+                            && resolved_version[1..conflict.head_context.len()]
+                                .chars()
+                                .any(|c| !c.is_whitespace())
+                        {
+                            resolved_version = resolved_version[1..].to_string();
+                        }
+
                         let mut found_context = false;
                         for _ in 0..conflict.nr_head_context_lines.saturating_sub(1).max(1) {
                             if resolved_version.starts_with(&conflict.head_context) {
