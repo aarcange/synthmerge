@@ -1,6 +1,6 @@
 [package]
 name = "synthllm"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Self-contained LLM client with retries, SSE streaming, response caching and endpoint fallbacks"
 repository = "https://gitlab.com/aarcange/synthmerge"
