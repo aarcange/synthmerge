@@ -45,6 +45,7 @@ models = [
     "Claude Sonnet 4.6 (default)",
     "Claude Sonnet 4.5 (default)",
     "Claude Sonnet 4.0 (default)",
+    "Qwen4-35B-A3B-UD-Q6_K (gbnf) {0.4.5}",
     "Qwen3.8-27B-UD-Q6_K_XL (gbnf)",
     "Qwen3.6-35B-A3B-UD-Q6_K_XL (gbnf)",
     "Qwen3.6-27B-UD-Q6_K_XL (gbnf)",
