@@ -855,6 +855,22 @@ Model: Claude Sonnet 4.6 (default)
   Average tokens: 5768.64
   Average duration: 3.57 s
 
+# temperature: 0.15 top_k: 20 top_p: 0.8 min_p: 0.00
+# llama.cpp vulkan enable_thinking: false
+Model: Qwen4-35B-A3B-UD-Q6_K (gbnf) {0.4.5}
+  Accuracy: 59.70% (674/1129)
+  Accuracy (aligned): 70.50% (796/1129)
+  Accuracy (stripped): 73.78% (833/1129)
+  Error Rate: 0.35% (4/1129)
+  Average input tokens: 4640.38
+  Average output tokens: 170.16
+  Average duration: 3.39 s
+  Average prob: 15.4% (+- 39.2)
+  Average prob (incorrect): 3.7% (+- 38.6)
+  Average prob (stripped): 25.3% (+- 37.3)
+  Average prob (aligned): 27.3% (+- 36.9)
+  Average prob (correct): 34.1% (+- 35.2)
+
 Model: gpt-5.6-luna (medium)
   Accuracy: 58.90% (665/1129)
   Accuracy (aligned): 62.80% (709/1129)
@@ -1099,6 +1115,22 @@ Model: Gemini 2.5 Flash (low userctx) # reasoning_effort: low
   Error Rate: 13.82% (156/1129)
   Average tokens: 5942.75
   Average duration: 4.22 s
+
+# temperature: 0.15 top_k: 20 top_p: 0.8 min_p: 0.00
+# llama.cpp vulkan enable_thinking: false
+Model: Qwen4-35B-A3B-UD-Q6_K (gbnf) {0.4.4}
+  Accuracy: 37.11% (419/1129)
+  Accuracy (aligned): 69.71% (787/1129)
+  Accuracy (stripped): 72.81% (822/1129)
+  Error Rate: 0.09% (1/1129)
+  Average input tokens: 4619.40
+  Average output tokens: 164.16
+  Average duration: 3.49 s
+  Average prob: 13.0% (+- 39.6)
+  Average prob (incorrect): 3.1% (+- 36.5)
+  Average prob (stripped): 22.4% (+- 37.6)
+  Average prob (aligned): 23.2% (+- 37.4)
+  Average prob (correct): 38.2% (+- 34.4)
 
 # if Beam 0 is wrong, Beam 1 is right 10.54% of the time
 Model: Patchpal AI 7B (#1)
