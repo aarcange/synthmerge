@@ -34,7 +34,12 @@ consumer crate.
   Patchpal endpoints can return several beams at once. On OpenAI-compatible
   endpoints, `n_probs: 2` adds the client-side perplexity beams (see
   below). All results are returned to the caller for ensemble voting or
-  beam search.
+  beam search. `ApiClient::query_variant` queries a single configured
+  variant of the endpoint or of one of its fallbacks (the chain index
+  selects the endpoint, the variant index its own variant) and returns its
+  index and entries (`VariantResponse`), so the caller can name the model
+  that answered and query the very same variant again; it never walks the
+  chain by itself.
 - **Transient-failure retry with exponential backoff.** Per-endpoint
   `delay`/`max_delay`/`retries` budget, with careful special-casing of
   errors that must **not** be retried:
@@ -114,7 +119,7 @@ consumer crate.
 | Module | Responsibility |
 | --- | --- |
 | `config` | YAML schema, parsing and validation. |
-| `api_client` | `ApiClient`, `ApiRequest`, `ApiResponse`, retries, fallbacks, streaming, payload and header construction. |
+| `api_client` | `ApiClient`, `ApiRequest`, `ApiResponse`, `VariantResponse`, retries, fallbacks, streaming, payload and header construction. |
 | `sse_parser` | Incremental SSE framing. |
 | `stream_accumulator` | Rebuilds an OpenAI-shaped JSON body from streamed deltas for OpenAI, Anthropic and Gemini. |
 | `lmdb_cache` | `ApiCache` / `PatchLocatorCache` traits over an LMDB-backed binary store, with zstd compression. |

@@ -78,6 +78,23 @@ pub struct ApiResponseEntry {
     pub duration: f64,
 }
 
+/// The response of a single variant of a single, concrete endpoint.
+///
+/// The variant is named explicitly because the caller may want to
+/// query it again on its own (e.g. to retry an answer it could not
+/// use): the index is the configured one, so the caller can name the
+/// model that answered and reuse the very payload it was queried with.
+#[derive(Debug)]
+pub struct VariantResponse {
+    /// The variant index: `ApiRequest::payload(endpoint, variant)` is
+    /// the very payload this variant was queried with.
+    pub variant: usize,
+    /// The entries of the variant. For OpenAI-compatible endpoints the
+    /// entries after the first one are the perplexity beams derived
+    /// from it.
+    pub entries: Vec<Result<ApiResponseEntry>>,
+}
+
 #[derive(Debug)]
 pub enum ApiRequestError {
     ExceedContextSize,
@@ -243,6 +260,116 @@ impl ApiClient {
         Err(last_error)
     }
 
+    /// Query exactly one configured variant of one endpoint of the
+    /// chain, with a compatible typed payload.
+    ///
+    /// `endpoint` indexes the chain as `ApiRequest` does: 0 is the
+    /// endpoint itself, 1.. are its fallbacks in configuration order.
+    /// The fallbacks are resolved through `with_fallbacks`, so an index
+    /// beyond the enabled chain is rejected without sending a request.
+    ///
+    /// The returned index is the original configured variant index, so
+    /// the caller can name the model that answered and query the very
+    /// same variant again. OpenAI perplexity beams are included after
+    /// the initial entry.
+    ///
+    /// This performs the usual transport retries, but it never walks
+    /// the chain: the caller decides which endpoint to query, and when.
+    /// An out-of-range endpoint or variant index is rejected without
+    /// sending a request; request failures for OpenAI and Anthropic are
+    /// returned as `Err` entries.
+    pub async fn query_variant(
+        &self,
+        payload: &RequestPayload,
+        endpoint: usize,
+        variant: usize,
+    ) -> Result<VariantResponse> {
+        if endpoint == 0 {
+            return self.query_endpoint_variant(payload, variant).await;
+        }
+        let Some(fallback) = self.fallbacks().get(endpoint - 1) else {
+            bail!(
+                "Endpoint index {} out of range for endpoint {}",
+                endpoint,
+                self.endpoint.name
+            );
+        };
+        ApiClient::new(
+            fallback.clone(),
+            self.lmdb_cache.clone(),
+            self.markers.clone(),
+        )
+        .with_user_agent(self.user_agent.clone())
+        .query_endpoint_variant(payload, variant)
+        .await
+    }
+
+    /// Query exactly one configured variant of this endpoint, see
+    /// [`Self::query_variant`].
+    async fn query_endpoint_variant(
+        &self,
+        payload: &RequestPayload,
+        variant: usize,
+    ) -> Result<VariantResponse> {
+        // The variant list is the single source of truth: an index
+        // beyond it is rejected before any request is sent.
+        let Some(parameters) = self.endpoint.variants().nth(variant) else {
+            bail!(
+                "Variant index {} out of range for endpoint {}",
+                variant,
+                self.endpoint.name
+            );
+        };
+        let parameters = parameters.into_owned();
+        let messages = match (&self.endpoint.config, payload) {
+            (EndpointTypeConfig::Patchpal { .. }, RequestPayload::Patchpal { patch, code }) => {
+                let mut response = self.query_patchpal(patch, code).await?;
+                assert_eq!(response.len(), 1);
+                return Ok(VariantResponse {
+                    variant: 0,
+                    entries: response.remove(0),
+                });
+            }
+            (EndpointTypeConfig::Patchpal { .. }, _) => {
+                bail!("Patchpal requires a typed patch/code payload");
+            }
+            (_, RequestPayload::Messages(messages)) => messages.as_slice(),
+            (_, RequestPayload::Patchpal { .. }) => bail!("Chat endpoint requires messages"),
+        };
+        let entries = match &self.endpoint.config {
+            EndpointTypeConfig::OpenAI {
+                no_chat, grammar, ..
+            } => {
+                let mut perplexity = Vec::new();
+                let mut entries = Vec::new();
+                loop {
+                    entries.push(
+                        self.query_openai_variant(
+                            messages,
+                            &parameters,
+                            no_chat,
+                            grammar,
+                            &mut perplexity,
+                        )
+                        .await,
+                    );
+                    if perplexity.is_empty() {
+                        break;
+                    }
+                    // Consume the beams derived from the first answer one
+                    // per request. Never clear the queue: that would query
+                    // the original payload and generate the beams again.
+                }
+                entries
+            }
+            EndpointTypeConfig::Anthropic { .. } => {
+                vec![self.query_anthropic_variant(messages, &parameters).await]
+            }
+            EndpointTypeConfig::Patchpal { .. } => unreachable!("handled above"),
+        };
+        Ok(VariantResponse { variant, entries })
+    }
+
     async fn query_endpoint(
         &self,
         api_request: &ApiRequest,
@@ -259,7 +386,12 @@ impl ApiClient {
             }
             EndpointTypeConfig::Patchpal { .. } => {
                 Self::require_patchpal(api_request, endpoint_index)?;
-                self.query_patchpal(api_request, endpoint_index).await
+                let Some(RequestPayload::Patchpal { patch, code }) =
+                    api_request.payload(endpoint_index, 0)
+                else {
+                    unreachable!("require_patchpal validated the payload");
+                };
+                self.query_patchpal(patch, code).await
             }
         }
     }
@@ -904,11 +1036,7 @@ impl ApiClient {
         Ok(())
     }
 
-    async fn query_patchpal(
-        &self,
-        request: &ApiRequest,
-        endpoint_index: usize,
-    ) -> Result<ApiResponse> {
+    async fn query_patchpal(&self, patch: &str, code: &str) -> Result<ApiResponse> {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::CONTENT_TYPE,
@@ -917,10 +1045,9 @@ impl ApiClient {
 
         // Serialize raw input directly, preserving every byte, including
         // empty code and absent final newlines. Markers have no meaning here.
-        let (patch, code) = match request.payload(endpoint_index, 0) {
-            Some(RequestPayload::Patchpal { patch, code }) => (patch, code),
-            _ => bail!("Patchpal requires a typed patch/code payload"),
-        };
+        if patch.is_empty() {
+            bail!("Patchpal request requires a nonempty patch");
+        }
 
         let payload = serde_json::json!({"jsonrpc": "2.0",
                                          "method": "inference",
