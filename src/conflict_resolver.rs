@@ -240,7 +240,7 @@ impl<'a> ConflictResolver<'a> {
             .map(|r| {
                 let mut info = String::new();
                 for (variant, variants) in r.iter().enumerate() {
-                    self.get_variant_name(endpoint, variant)
+                    Self::get_variant_name(endpoint, variant)
                         .map(|x| info.push_str(&format!(" | {x}")));
                     for (beam, entry) in variants.iter().enumerate() {
                         if let Ok(entry) = entry {
@@ -292,13 +292,12 @@ impl<'a> ConflictResolver<'a> {
     }
 
     fn get_model_name_multi(
-        &self,
         endpoint: &EndpointConfig,
         variant: usize,
         beam: usize,
         multi: usize,
     ) -> String {
-        let variant_name = self.get_variant_name(endpoint, variant);
+        let variant_name = Self::get_variant_name(endpoint, variant);
         let mut name = endpoint.name.to_string();
         let mut open = false;
         if let Some(variant_name) = *variant_name {
@@ -326,11 +325,11 @@ impl<'a> ConflictResolver<'a> {
         name
     }
 
-    fn get_model_name(&self, endpoint: &EndpointConfig, variant: usize, beam: usize) -> String {
-        self.get_model_name_multi(endpoint, variant, beam, 0)
+    fn get_model_name(endpoint: &EndpointConfig, variant: usize, beam: usize) -> String {
+        Self::get_model_name_multi(endpoint, variant, beam, 0)
     }
 
-    fn get_variant_name(&self, endpoint: &EndpointConfig, variant: usize) -> Box<Option<String>> {
+    fn get_variant_name(endpoint: &EndpointConfig, variant: usize) -> Box<Option<String>> {
         match &endpoint.config {
             EndpointTypeConfig::OpenAI { variants, .. }
             | EndpointTypeConfig::Anthropic { variants, .. } => {
@@ -414,7 +413,7 @@ impl<'a> ConflictResolver<'a> {
                     let api_response_entry = match api_response_entry {
                         Ok(api_response_entry) => api_response_entry,
                         Err(e) => {
-                            let model = self.get_model_name(endpoint, variant, beam);
+                            let model = Self::get_model_name(endpoint, variant, beam);
                             log::error!("Skipping {} - {}", model, e);
                             record_error(&model, false);
                             continue;
@@ -424,7 +423,7 @@ impl<'a> ConflictResolver<'a> {
                     let resolved_strings = match self.parse_response(&api_response_entry.response) {
                         Ok(resolved_strings) => resolved_strings,
                         Err(e) => {
-                            let model = self.get_model_name(endpoint, variant, beam);
+                            let model = Self::get_model_name(endpoint, variant, beam);
                             log::warn!("Skipping {} - {}", model, e);
                             record_error(&model, beam == 0);
                             continue;
@@ -435,7 +434,7 @@ impl<'a> ConflictResolver<'a> {
 
                     let mut seen_resolved = std::collections::HashMap::new();
                     for (multi, resolved_string) in resolved_strings.iter().enumerate() {
-                        let model = self.get_model_name_multi(endpoint, variant, beam, multi);
+                        let model = Self::get_model_name_multi(endpoint, variant, beam, multi);
                         let mut resolved_version = resolved_string.to_string();
 
                         // Strip a spurious leading newline if removing it makes
