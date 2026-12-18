@@ -117,7 +117,31 @@ fn default_n_beams() -> u32 {
     3
 }
 
+impl EndpointTypeConfig {
+    /// Whether the protocol supports multi-turn conversations, that is
+    /// whether a model answer can be stacked as an assistant turn and
+    /// the exchange continued with another user message.
+    ///
+    /// Patchpal is a flat JSON-RPC protocol without conversation
+    /// history, and the legacy OpenAI completions (`no_chat`) receive a
+    /// single concatenated prompt, where a stacked assistant turn would
+    /// be flattened into the prompt text: neither can be continued.
+    pub fn supports_multi_turn(&self) -> bool {
+        match self {
+            EndpointTypeConfig::OpenAI { no_chat, .. } => !*no_chat,
+            EndpointTypeConfig::Anthropic { .. } => true,
+            EndpointTypeConfig::Patchpal { .. } => false,
+        }
+    }
+}
+
 impl EndpointConfig {
+    /// Whether the endpoint supports multi-turn conversations, see
+    /// [`EndpointTypeConfig::supports_multi_turn`].
+    pub fn supports_multi_turn(&self) -> bool {
+        self.config.supports_multi_turn()
+    }
+
     /// The endpoint followed by its fallbacks, in the order they are
     /// meant to be tried.
     pub fn chain(&self) -> impl Iterator<Item = &EndpointConfig> {
@@ -613,6 +637,26 @@ mod tests {
         // deserialized endpoint must not yield zero variants.
         let endpoint = make("name: e\nurl: u\ntype: openai\nvariants: []\n");
         assert_eq!(endpoint.variants().count(), 1);
+    }
+
+    #[test]
+    fn test_supports_multi_turn() {
+        // Chat endpoints can stack an assistant turn and continue.
+        for yaml in [
+            "name: e\nurl: u\ntype: openai\n",
+            "name: e\nurl: u\ntype: anthropic\n",
+        ] {
+            assert!(make(yaml).supports_multi_turn(), "{yaml}");
+        }
+        // Legacy completions and patchpal cannot.
+        assert!(!make("name: e\nurl: u\ntype: openai\nno_chat: true\n").supports_multi_turn());
+        assert!(!make("name: e\nurl: u\ntype: patchpal\n").supports_multi_turn());
+        // The fallbacks are independent endpoints with their own protocol.
+        let endpoint = make(
+            "name: e\nurl: u\ntype: openai\nfallbacks:\n  - name: f\n    url: u\n    type: patchpal\n",
+        );
+        let chain: Vec<bool> = endpoint.chain().map(|e| e.supports_multi_turn()).collect();
+        assert_eq!(chain, [true, false]);
     }
 
     #[test]

@@ -278,6 +278,7 @@ The `fallbacks` list allows you to specify backup endpoints that are automatical
 
 1. **Trigger**: Fallbacks are triggered only when **all variants** of the endpoint fail
 2. **Order**: Fallbacks are tried in the order they are listed in the configuration
+3. **Format retry**: A chat variant whose answer contains no `PATCHED CODE` block is retried once, continuing its own conversation (its answer plus a format-correction instruction). The retry goes to the endpoint that actually answered, so a fallback retries on its own conversation. A retry that fails is a parse failure, not an endpoint failure: it does not trigger the fallbacks again. Patchpal and legacy non-chat completions are not retried.
 
 ### Configuration Example
 

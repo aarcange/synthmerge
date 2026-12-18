@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use synthcore::conflict::{CommitType, Conflict, ResolvedConflict};
 use synthcore::diff::create_diff;
-use synthllm::api_client::{ApiClient, ApiRequest, ApiResponse, RequestPayload};
+use synthllm::api_client::{
+    ApiClient, ApiRequest, ApiResponse, ApiResponseEntry, Message, MessageRole, RequestPayload,
+};
 use synthllm::config::{Config, EndpointConfig, EndpointTypeConfig};
 use synthllm::lmdb_cache::{ApiCache, LmdbCacheImpl};
 use synthllm::markers::PatchedCodeMarkers;
@@ -56,6 +58,14 @@ impl<'a> ConflictResolver<'a> {
         PatchedCodeMarkers::new(Self::PATCHED_CODE_START, Self::PATCHED_CODE_END)
     }
 
+    fn start_regex() -> Regex {
+        Regex::new(Self::REGEXP_PATCHED_CODE_START).unwrap()
+    }
+
+    fn end_regex() -> Regex {
+        Regex::new(Self::REGEXP_PATCHED_CODE_END).unwrap()
+    }
+
     pub fn new(
         config: &'a Config,
         git_diff: Option<String>,
@@ -75,8 +85,8 @@ impl<'a> ConflictResolver<'a> {
             config,
             git_diff,
             bench,
-            start_regex: Regex::new(Self::REGEXP_PATCHED_CODE_START).unwrap(),
-            end_regex: Regex::new(Self::REGEXP_PATCHED_CODE_END).unwrap(),
+            start_regex: Self::start_regex(),
+            end_regex: Self::end_regex(),
             reject_no_change,
             lmdb_cache,
             fallbacks: true,
@@ -192,8 +202,18 @@ impl<'a> ConflictResolver<'a> {
                     &code,
                     self.create_git_diff(conflict).as_deref(),
                 )?;
+                let endpoint = endpoint.clone();
+                let start_regex = self.start_regex.clone();
+                let end_regex = self.end_regex.clone();
                 let handle = tokio::spawn(async move {
-                    let result = client.query(&api_request).await;
+                    let result = Self::query_with_retry(
+                        &client,
+                        &api_request,
+                        &endpoint,
+                        &start_regex,
+                        &end_regex,
+                    )
+                    .await;
                     (result, endpoint_index)
                 });
                 futures.push(handle);
@@ -907,12 +927,19 @@ static inline struct feat *get_special_something(double option, struct device *d
     }
 
     /// Parse the API response into 3 solutions
-    fn parse_response(&self, response: &String) -> Result<Vec<String>> {
-        let start_regex = &self.start_regex;
-        let end_regex = &self.end_regex;
-
+    fn parse_response(&self, response: &str) -> Result<Vec<String>> {
         log::info!("Response:\n{}", response);
+        Self::parse_response_with(response, &self.start_regex, &self.end_regex)
+    }
 
+    /// The parser behind `parse_response`, without logging: it is also
+    /// used to decide whether a variant answered in the expected format,
+    /// before the response is logged for real.
+    fn parse_response_with(
+        response: &str,
+        start_regex: &Regex,
+        end_regex: &Regex,
+    ) -> Result<Vec<String>> {
         let mut results = Vec::new();
         let mut err: Option<Result<Vec<String>, anyhow::Error>> = None;
         let mut start = 0;
@@ -945,6 +972,530 @@ static inline struct feat *get_special_something(double option, struct device *d
         } else {
             Ok(results)
         }
+    }
+
+    /// Whether a variant answered in the expected format, that is
+    /// whether at least one of its entries (the answer or one of its
+    /// beams) parses.
+    fn variant_answered(
+        entries: &[Result<ApiResponseEntry>],
+        start_regex: &Regex,
+        end_regex: &Regex,
+    ) -> bool {
+        entries.iter().any(|entry| {
+            entry.as_ref().is_ok_and(|entry| {
+                Self::parse_response_with(&entry.response, start_regex, end_regex).is_ok()
+            })
+        })
+    }
+
+    /// The answer to stack in a retry conversation: the first entry of
+    /// the variant, when it succeeded and is not blank. Beams are
+    /// derived candidates, not assistant turns, and an empty assistant
+    /// turn is rejected by some providers.
+    fn retryable_answer(entries: &[Result<ApiResponseEntry>]) -> Option<&str> {
+        entries
+            .first()?
+            .as_ref()
+            .ok()
+            .map(|entry| entry.response.as_str())
+            .filter(|response| !response.trim().is_empty())
+    }
+
+    /// Stack the answer of a variant that did not parse and a user
+    /// directive explaining the expected format on the very messages
+    /// the variant received, so the model continues its own answer.
+    fn build_retry_request(original_messages: &[Message], original_response: &str) -> Vec<Message> {
+        let mut messages = original_messages.to_vec();
+        messages.push(Message::new(MessageRole::Assistant, original_response));
+        messages.push(Message::new(
+            MessageRole::User,
+            Self::create_retry_instruction(),
+        ));
+        messages
+    }
+
+    /// The user directive explaining a format failure.
+    ///
+    /// The example deliberately does not embed the original code: it is
+    /// fenced and wrapped in the code markers, and showing it inside
+    /// the patched code markers invites the model to echo the unpatched
+    /// code with the fences, which both the parser and the head/tail
+    /// context checks reject. The markers of the example are flush left
+    /// because the end marker is matched with a `^` anchored regex.
+    fn create_retry_instruction() -> String {
+        format!(
+            "The previous response did not contain the solution in the \
+             expected format: no valid PATCHED CODE block was found.\n\
+             Try again and make sure your answer includes the final \
+             PATCHED CODE between the markers {patched_code_start} and \
+             {patched_code_end}, each one alone on its line and without \
+             markdown fences.\n\
+             \n\
+             The block must look like this:\n\
+             \n\
+             {patched_code_start}\n\
+             ... the final patched code, including the unchanged head and tail context lines ...\n\
+             {patched_code_end}",
+            patched_code_start = Self::PATCHED_CODE_START,
+            patched_code_end = Self::PATCHED_CODE_END
+        )
+    }
+
+    /// Query the endpoint chain and retry, one variant at a time, the
+    /// variants whose answer cannot be parsed.
+    ///
+    /// `ApiClient::query` treats any well formed HTTP answer as a
+    /// success, but a chat model can answer with prose that contains no
+    /// PATCHED CODE block. Such a variant is retried on its own with a
+    /// multi-turn conversation built from the messages it received, so
+    /// that the retry continues the chat of the endpoint that actually
+    /// answered: when the fallback answered, the retry goes to the
+    /// fallback, not to the endpoint that failed.
+    ///
+    /// A retry that fails is a parse failure, not an endpoint failure:
+    /// the fallback chain is not walked again, the original entries are
+    /// kept and the caller records the error.
+    async fn query_with_retry(
+        client: &ApiClient,
+        api_request: &ApiRequest,
+        endpoint: &EndpointConfig,
+        start_regex: &Regex,
+        end_regex: &Regex,
+    ) -> Result<(ApiResponse, Option<usize>)> {
+        let (mut response, fallback) = client.query(api_request).await?;
+
+        // The chain index of the endpoint that answered: 0 is the
+        // endpoint itself, 1.. are its fallbacks in configuration order.
+        let endpoint_index = fallback.map_or(0, |fallback| fallback + 1);
+        let Some(answered_by) = endpoint.chain().nth(endpoint_index) else {
+            return Ok((response, fallback));
+        };
+        if !answered_by.supports_multi_turn() {
+            return Ok((response, fallback));
+        }
+
+        for (variant, entries) in response.iter_mut().enumerate() {
+            if Self::variant_answered(entries, start_regex, end_regex) {
+                continue;
+            }
+            let variant_name = Self::get_variant_name(answered_by, variant);
+            let variant_pipe = variant_name
+                .as_deref()
+                .map(|name| format!(" | {}", name))
+                .unwrap_or_default();
+            // Model name including the variant name, used in log messages
+            let model = Self::get_model_name(answered_by, variant, 0);
+            let Some(RequestPayload::Messages(messages)) =
+                api_request.payload(endpoint_index, variant)
+            else {
+                continue;
+            };
+            let Some(answer) = Self::retryable_answer(entries) else {
+                log::warn!("Not retrying {}: no answer to continue", model);
+                continue;
+            };
+            let retry = Self::build_retry_request(messages, answer);
+
+            // The retry may replace the answer: log the original one, so
+            // that the parse failure stays diagnosable.
+            log::info!("Response (parse failure):\n{}", answer);
+
+            println!(
+                " - {} retrying (parse failure){}",
+                answered_by.name, variant_pipe
+            );
+            match client
+                .query_variant(&RequestPayload::Messages(retry), endpoint_index, variant)
+                .await
+            {
+                Ok(retry) if !retry.entries.iter().all(Result::is_err) => {
+                    *entries = retry.entries;
+                }
+                Ok(_) => {
+                    log::warn!("Retry of {} produced no usable answer", model);
+                }
+                Err(e) => {
+                    log::warn!("Retry of {} failed: {:#}", model, e);
+                }
+            }
+        }
+
+        Ok((response, fallback))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    fn usable_answer() -> String {
+        format!(
+            "{start}\nctx1\nnew line\nctx2\n{end}",
+            start = ConflictResolver::PATCHED_CODE_START,
+            end = ConflictResolver::PATCHED_CODE_END
+        )
+    }
+
+    fn response_entry(response: &str) -> Result<ApiResponseEntry> {
+        Ok(ApiResponseEntry {
+            response: response.to_string(),
+            logprob: None,
+            input_tokens: None,
+            output_tokens: None,
+            duration: 0.0,
+        })
+    }
+
+    fn answered(response: &ApiResponse) -> bool {
+        response.iter().any(|entries| {
+            ConflictResolver::variant_answered(
+                entries,
+                &ConflictResolver::start_regex(),
+                &ConflictResolver::end_regex(),
+            )
+        })
+    }
+
+    fn openai_reply(content: &str, finish_reason: &str) -> Value {
+        json!({"choices": [{"message": {"content": content}, "finish_reason": finish_reason}],
+               "usage": {"prompt_tokens": 17, "completion_tokens": 23, "total_tokens": 40}})
+    }
+
+    /// A fake OpenAI-compatible server on an ephemeral port, so that the
+    /// tests run the real HTTP client without a service or credentials.
+    struct FakeOpenAi {
+        url: String,
+        requests: Arc<Mutex<Vec<Value>>>,
+        shutdown: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl FakeOpenAi {
+        fn new(reply: impl Fn(&Value) -> Value + Send + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            );
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let recorded = requests.clone();
+            let stopped = shutdown.clone();
+            let thread = thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("fake HTTP accept: {error}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let request = Self::read_request(&mut stream);
+                    recorded.lock().unwrap().push(request.clone());
+                    let body = reply(&request).to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                }
+            });
+            Self {
+                url,
+                requests,
+                shutdown,
+                thread: Some(thread),
+            }
+        }
+
+        fn read_request(stream: &mut TcpStream) -> Value {
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                let count = stream.read(&mut buffer).expect("fake HTTP read");
+                assert_ne!(count, 0, "incomplete fake HTTP request");
+                bytes.extend_from_slice(&buffer[..count]);
+                if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                    let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap())
+                        })
+                        .expect("Content-Length header");
+                    let start = end + 4;
+                    if bytes.len() >= start + length {
+                        return serde_json::from_slice(&bytes[start..start + length]).unwrap();
+                    }
+                }
+            }
+        }
+
+        fn endpoint(&self, name: &str) -> EndpointConfig {
+            serde_yaml::from_str(&format!(
+                "name: {name}\nurl: {}\ntype: openai\ndelay: 0\nretries: 1\ntimeout: 2000\njson: {{model: {name}}}\n",
+                self.url
+            ))
+            .unwrap()
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for FakeOpenAi {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Relaxed);
+            let result = self.thread.take().unwrap().join();
+            if !thread::panicking() {
+                result.expect("fake HTTP server panicked");
+            }
+        }
+    }
+
+    async fn query(endpoint: &EndpointConfig) -> (ApiResponse, Option<usize>) {
+        let client = ApiClient::new(
+            endpoint.clone(),
+            None,
+            ConflictResolver::patched_code_markers(),
+        );
+        let request =
+            ConflictResolver::endpoint_request(endpoint, "PROMPT", "PATCH", "CODE", None).unwrap();
+        ConflictResolver::query_with_retry(
+            &client,
+            &request,
+            endpoint,
+            &ConflictResolver::start_regex(),
+            &ConflictResolver::end_regex(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn test_variant_answered() {
+        let start = ConflictResolver::start_regex();
+        let end = ConflictResolver::end_regex();
+        // A transport error is not an answer.
+        assert!(!ConflictResolver::variant_answered(
+            &[Err(anyhow::anyhow!("boom"))],
+            &start,
+            &end
+        ));
+        // A well formed but unparseable answer is not an answer either.
+        assert!(!ConflictResolver::variant_answered(
+            &[response_entry("hello")],
+            &start,
+            &end
+        ));
+        assert!(ConflictResolver::variant_answered(
+            &[response_entry(&usable_answer())],
+            &start,
+            &end
+        ));
+        // A usable beam is enough: the whole cohort is preserved.
+        assert!(ConflictResolver::variant_answered(
+            &[response_entry("hello"), response_entry(&usable_answer())],
+            &start,
+            &end
+        ));
+    }
+
+    #[test]
+    fn test_retryable_answer() {
+        assert_eq!(
+            ConflictResolver::retryable_answer(&[response_entry("hello")]),
+            Some("hello")
+        );
+        // An empty assistant turn is rejected by some providers.
+        for empty in ["", " \t\r\n"] {
+            assert!(
+                ConflictResolver::retryable_answer(&[response_entry(empty)]).is_none(),
+                "{empty:?}"
+            );
+        }
+        // Only the first entry can supply the conversation: beams are
+        // derived candidates, not assistant turns.
+        assert!(
+            ConflictResolver::retryable_answer(&[
+                Err(anyhow::anyhow!("boom")),
+                response_entry("beam"),
+            ])
+            .is_none()
+        );
+        assert!(ConflictResolver::retryable_answer(&[]).is_none());
+    }
+
+    #[test]
+    fn test_retry_instruction_is_parseable() {
+        let instruction = ConflictResolver::create_retry_instruction();
+        // A fenced example would invite the model to echo the fences.
+        assert!(!instruction.contains(ConflictResolver::FENCE));
+        let parsed = ConflictResolver::parse_response_with(
+            &instruction,
+            &ConflictResolver::start_regex(),
+            &ConflictResolver::end_regex(),
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+    }
+
+    #[test]
+    fn test_build_retry_request_stacks_the_answer() {
+        let endpoint: EndpointConfig =
+            serde_yaml::from_str("name: e\nurl: https://example.com\ntype: openai\n").unwrap();
+        let request =
+            ConflictResolver::endpoint_request(&endpoint, "PROMPT", "PATCH", "CODE", None).unwrap();
+        let Some(RequestPayload::Messages(messages)) = request.payload(0, 0) else {
+            panic!("expected chat messages");
+        };
+        let retry = ConflictResolver::build_retry_request(messages, "bad answer");
+        assert_eq!(retry.len(), messages.len() + 2);
+        // The retry conversation replays the original one verbatim.
+        assert_eq!(&retry[..messages.len()], messages.as_slice());
+        assert_eq!(retry[messages.len()].role, MessageRole::Assistant);
+        assert_eq!(retry[messages.len()].content, "bad answer");
+        assert_eq!(retry[messages.len() + 1].role, MessageRole::User);
+        assert_eq!(
+            retry[messages.len() + 1].content,
+            ConflictResolver::create_retry_instruction()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_retry_continues_the_variant_that_did_not_parse() {
+        let server = FakeOpenAi::new(|request| {
+            if request["messages"].as_array().unwrap().len() == 2 {
+                openai_reply("no markers here", "stop")
+            } else {
+                openai_reply(&usable_answer(), "stop")
+            }
+        });
+        let endpoint = server.endpoint("primary");
+        let (response, fallback) = query(&endpoint).await;
+        assert!(fallback.is_none());
+        assert!(answered(&response));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let retry = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(retry.len(), 4);
+        assert_eq!(
+            &retry[..2],
+            requests[0]["messages"].as_array().unwrap().as_slice()
+        );
+        assert_eq!(
+            retry[2],
+            json!({"role": "assistant", "content": "no markers here"})
+        );
+        assert_eq!(retry[3]["role"], "user");
+        assert!(
+            retry[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains(ConflictResolver::PATCHED_CODE_START)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_retry_goes_to_the_fallback_that_answered() {
+        // The primary fails before answering, so the fallback is
+        // queried; the fallback answers without the markers, so the
+        // retry must continue the fallback's conversation, not the
+        // primary's.
+        let server = FakeOpenAi::new(|request| {
+            if request["model"] == "primary" {
+                json!({"error": {"type": "exceed_context_size_error", "message": "too long"}})
+            } else if request["messages"].as_array().unwrap().len() == 2 {
+                openai_reply("fallback malformed", "stop")
+            } else {
+                openai_reply(&usable_answer(), "stop")
+            }
+        });
+        let mut endpoint = server.endpoint("primary");
+        endpoint.fallbacks.push(server.endpoint("fallback"));
+        let (response, fallback) = query(&endpoint).await;
+        assert_eq!(fallback, Some(0));
+        assert!(answered(&response));
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| r["model"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["primary", "fallback", "fallback"]
+        );
+        let retry = requests[2]["messages"].as_array().unwrap();
+        assert_eq!(retry.len(), 4);
+        assert_eq!(
+            &retry[..2],
+            requests[1]["messages"].as_array().unwrap().as_slice()
+        );
+        assert_eq!(
+            retry[2],
+            json!({"role": "assistant", "content": "fallback malformed"})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_failed_retry_keeps_the_original_answer() {
+        // A retry that fails is a parse failure, not an endpoint
+        // failure: the original entries are kept and no fallback is
+        // walked again.
+        let server = FakeOpenAi::new(|request| {
+            if request["messages"].as_array().unwrap().len() == 2 {
+                openai_reply("original malformed", "stop")
+            } else {
+                // The retry is truncated: the client returns an Err entry.
+                openai_reply("truncated", "length")
+            }
+        });
+        let endpoint = server.endpoint("primary");
+        let (response, fallback) = query(&endpoint).await;
+        assert!(fallback.is_none());
+        assert_eq!(
+            response[0][0].as_ref().unwrap().response,
+            "original malformed"
+        );
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_no_chat_is_not_retried() {
+        let server = FakeOpenAi::new(|request| {
+            assert!(request.get("prompt").is_some());
+            json!({"choices": [{"text": "malformed completion", "finish_reason": "stop"}]})
+        });
+        let mut endpoint = server.endpoint("completion");
+        if let EndpointTypeConfig::OpenAI { no_chat, .. } = &mut endpoint.config {
+            *no_chat = true;
+        }
+        let (response, _) = query(&endpoint).await;
+        assert_eq!(
+            response[0][0].as_ref().unwrap().response,
+            "malformed completion"
+        );
+        assert_eq!(server.requests().len(), 1);
     }
 }
 
