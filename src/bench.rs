@@ -636,6 +636,7 @@ impl Bench {
 
             let conflicts = BTreeMap::from([(conflict.file_path.clone(), vec![conflict])]);
 
+            let mut results = Vec::new();
             let resolved_conflicts = resolver.resolve_conflicts(&conflicts, &[]).await;
             let resolved_conflicts = match resolved_conflicts {
                 Ok((resolved_conflicts, resolved_errors)) => {
@@ -659,7 +660,7 @@ impl Bench {
                             parsed_retries: None,
                         };
                         for _ in 0..*error_count {
-                            self.results.push(test_result.clone());
+                            results.push(test_result.clone());
                         }
                     }
                     for resolved_conflict in resolved_conflicts.iter() {
@@ -685,13 +686,13 @@ impl Bench {
                             format_retries: None,
                             parsed_retries: None,
                         };
-                        self.results.push(test_result);
+                        results.push(test_result);
                     }
                     // A format-retry record is a statistic, not an
                     // evaluation of the model: the accuracy fields are
                     // left empty and the row is skipped by the stats.
                     for (model, attempts) in resolved_errors.model_attempts {
-                        self.results.push(TestResult {
+                        results.push(TestResult {
                             entry_index: i,
                             model,
                             correct: false,
@@ -765,9 +766,13 @@ impl Bench {
                         parsed_retries: None,
                     }
                 };
-                self.results.push(ai_consensus_result);
+                results.push(ai_consensus_result);
             }
 
+            // A resumed partial entry is reevaluated as a unit: replace
+            // all its prior rows, including the consensus row, so that
+            // neither accuracy nor retry statistics are counted twice.
+            self.replace_entry_results(i, results);
             modified = true;
             if let Ok(exit_code) = rx.try_recv() {
                 self.save_checkpoint(&args)?;
@@ -835,6 +840,16 @@ impl Bench {
         model_names
             .iter()
             .all(|model| completed.contains(model.as_str()))
+    }
+
+    /// Replace every row of an entry with the rows of its new evaluation.
+    ///
+    /// A resumed partial entry is reevaluated as a unit: keeping the
+    /// rows of the interrupted run would count the same model twice and
+    /// would double the format-retry statistics.
+    fn replace_entry_results(&mut self, entry_index: usize, results: Vec<TestResult>) {
+        self.results.retain(|r| r.entry_index != entry_index);
+        self.results.extend(results);
     }
 
     fn git_show_dirs(
@@ -1055,6 +1070,42 @@ mod tests {
         // An error row is an evaluation: the model ran and failed.
         bench.results.push(result(0, "second (#1)", true));
         assert!(bench.entry_completed(0, &model_names));
+    }
+
+    #[test]
+    fn test_replace_entry_results_drops_the_interrupted_run() {
+        let mut bench = Bench::new();
+        let result = |entry_index, model: &str, format_retries: Option<usize>| TestResult {
+            entry_index,
+            model: model.to_string(),
+            correct: format_retries.is_none(),
+            correct_aligned: format_retries.is_none(),
+            correct_stripped: format_retries.is_none(),
+            duration: 0.0,
+            input_tokens: None,
+            output_tokens: None,
+            logprob: None,
+            failed_patched_code: None,
+            error: false,
+            patch_commit_hash: "abc123".to_string(),
+            code_commit_hash: "def456^".to_string(),
+            format_retries,
+            parsed_retries: format_retries.map(|_| 1),
+        };
+        // The interrupted run of entry 0 left a row and a retry record.
+        bench.results.push(result(0, "m", None));
+        bench.results.push(result(0, "m", Some(1)));
+        // Entry 1 is untouched by the replacement.
+        bench.results.push(result(1, "m", None));
+
+        bench.replace_entry_results(0, vec![result(0, "m", None), result(0, "m", Some(2))]);
+        let mut rows: Vec<_> = bench
+            .results
+            .iter()
+            .map(|r| (r.entry_index, r.format_retries))
+            .collect();
+        rows.sort();
+        assert_eq!(rows, [(0, None), (0, Some(2)), (1, None)]);
     }
 
     #[test]
