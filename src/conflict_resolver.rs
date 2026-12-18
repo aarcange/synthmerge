@@ -1571,6 +1571,59 @@ mod tests {
         );
         assert_eq!(server.requests().len(), 1);
     }
+
+    #[test]
+    fn test_empty_code_can_accept_inserted_content() {
+        let config = Config::load_from_str(
+            "endpoints:\n  - name: e\n    url: https://example.com\n    type: openai\n",
+            std::path::Path::new("test.yaml"),
+        )
+        .unwrap();
+        let resolver = ConflictResolver::new(&config, None, true, None, false, false);
+        let endpoints = config.get_all_endpoints();
+        // A conflict with an empty conflict_code is a pure insertion
+        // point: the resolved version only adds lines.
+        let conflict = Conflict {
+            file_path: "a.c".to_string(),
+            commit_type: CommitType::Conflict,
+            ..Default::default()
+        };
+        let response = format!(
+            "{}\ninserted\n{}",
+            ConflictResolver::PATCHED_CODE_START,
+            ConflictResolver::PATCHED_CODE_END,
+        );
+        let results = vec![(Ok(vec![vec![response_entry(&response)]]), 0, None)];
+        let mut resolved = Vec::new();
+        let mut errors = ResolverErrors {
+            errors: HashMap::new(),
+            retry_files: HashSet::new(),
+            model_attempts: HashMap::new(),
+        };
+        resolver.process_results(&mut resolved, &mut errors, &results, &conflict, endpoints);
+        assert!(errors.errors.is_empty());
+        assert!(errors.retry_files.is_empty());
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].resolved_version, "inserted\n");
+    }
+
+    #[tokio::test]
+    async fn test_clean_hunks_skip_non_primary_conversations() {
+        let server = FakeOpenAi::new(|_| openai_reply(&usable_answer(), "stop"));
+        let mut endpoint = server.endpoint("secondary");
+        endpoint.primary = false;
+        let config = local_config(vec![endpoint]);
+        let resolver = ConflictResolver::new(&config, None, true, None, false, false);
+        let conflict = Conflict {
+            file_path: "a.c".to_string(),
+            commit_type: CommitType::Clean,
+            ..Default::default()
+        };
+        let conflicts = BTreeMap::from([(conflict.file_path.clone(), vec![conflict])]);
+        let (resolved, _) = resolver.resolve_conflicts(&conflicts, &[]).await.unwrap();
+        assert!(resolved.is_empty());
+        assert!(server.requests().is_empty());
+    }
 }
 
 // Local Variables:
