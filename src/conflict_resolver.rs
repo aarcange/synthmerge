@@ -47,6 +47,34 @@ enum RetryReason {
     PatchLike,
 }
 
+/// Per-class outcome of a conflict, used to decide whether the file
+/// may be retried with a larger context instead of settling for the
+/// other class' solutions.
+///
+/// This is not about the format retry: it tracks whether the models
+/// answered at all. When none of the primary models produced a usable
+/// answer and the failure is recoverable (e.g. the model returned the
+/// code unchanged because the input selected by patch_locator or git
+/// pointed at the wrong location), the solutions of the non-primary
+/// models are discarded so the file can be retried with an enlarged
+/// context.
+#[derive(Debug, Clone, Copy)]
+struct ClassStatus {
+    /// No beam-0/multi-0 solution from this class yet.
+    no_solutions: bool,
+    /// A failure that may succeed with a larger context was seen.
+    recoverable: bool,
+}
+
+impl ClassStatus {
+    fn new() -> Self {
+        Self {
+            no_solutions: true,
+            recoverable: false,
+        }
+    }
+}
+
 impl RetryReason {
     fn description(self) -> &'static str {
         match self {
@@ -481,8 +509,9 @@ impl<'a> ConflictResolver<'a> {
         conflict: &Conflict,
         endpoints: &[EndpointConfig],
     ) {
-        let mut recoverable = [false, false];
-        let mut no_solutions = [true, true];
+        // Indexed by `endpoint.primary as usize`: 0 is non-primary,
+        // 1 is primary.
+        let mut status = [ClassStatus::new(), ClassStatus::new()];
         let mut local_resolved_conflicts = Vec::new();
 
         // Validate that the content starts with head_context and ends with tail_context
@@ -502,15 +531,18 @@ impl<'a> ConflictResolver<'a> {
                 }
             };
 
-            let primary = if endpoint.primary { 1 } else { 0 };
+            let primary = endpoint.primary;
 
-            // Helper closure for error handling
+            // Helper for error handling: records the error and marks the
+            // class recoverable when the failure may succeed with a
+            // larger context.
             let mut record_error = |model: &str, retry: bool| {
                 *resolver_errors.errors.entry(model.to_string()).or_insert(0) += 1;
                 if retry {
-                    recoverable[primary] = true;
+                    status[primary as usize].recoverable = true;
                 }
             };
+            let mut found_beam0_multi0 = false;
 
             for (variant, api_response_variant) in result.iter().enumerate() {
                 for (beam, api_response_entry) in api_response_variant.iter().enumerate() {
@@ -672,15 +704,19 @@ impl<'a> ConflictResolver<'a> {
                             no_change,
                         });
                         if beam == 0 && multi == 0 {
-                            no_solutions[primary] = false;
+                            found_beam0_multi0 = true;
                         }
                     }
                 }
             }
+            if found_beam0_multi0 {
+                status[primary as usize].no_solutions = false;
+            }
         }
 
-        if (no_solutions[1] && recoverable[1])
-            || (no_solutions[1] && no_solutions[0] && recoverable[0])
+        let [non_primary, primary] = status;
+        if (primary.no_solutions && primary.recoverable)
+            || (primary.no_solutions && non_primary.no_solutions && non_primary.recoverable)
         {
             resolver_errors
                 .retry_files
