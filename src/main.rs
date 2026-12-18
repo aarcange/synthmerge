@@ -104,7 +104,6 @@ async fn main() -> Result<()> {
             None
         };
 
-        // Check if we're in a cherry-pick and extract commit if needed
         // Check if there are conflicts
         let conflicts = git_utils.find_conflicts(args.max_context_size, &prev_conflicts)?;
 
