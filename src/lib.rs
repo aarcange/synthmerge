@@ -4,6 +4,7 @@
 pub mod bench;
 pub mod bench_args;
 pub mod conflict_resolver;
+pub mod context;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 

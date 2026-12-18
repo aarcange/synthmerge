@@ -7,6 +7,7 @@ pub mod gcp_auth;
 pub mod lmdb_cache;
 pub mod logger;
 pub mod markers;
+pub mod message;
 pub mod prob;
 pub mod sse_parser;
 pub mod stream_accumulator;

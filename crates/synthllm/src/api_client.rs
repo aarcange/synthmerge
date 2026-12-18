@@ -2,8 +2,7 @@
 // Copyright (C) 2025-2026  Red Hat, Inc.
 
 use crate::config::{
-    EndpointConfig, EndpointContextElement, EndpointContextLayout, EndpointGrammar, EndpointJson,
-    EndpointTypeConfig, EndpointVariants,
+    EndpointConfig, EndpointGrammar, EndpointJson, EndpointTypeConfig, EndpointVariants,
 };
 use crate::lmdb_cache::{ApiCache, LmdbCacheImpl};
 use crate::markers::PatchedCodeMarkers;
@@ -20,14 +19,54 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug)]
+pub use crate::message::{Message, MessageRole, RequestPayload};
+
+/// The payloads sent to the endpoint chain. The outer index is the
+/// endpoint in the chain: 0 is the endpoint itself, 1.. are its
+/// fallbacks in configuration order. The inner list holds one payload
+/// per variant; a missing entry falls back to the last one, so one
+/// payload can be shared by all variants.
+///
+/// The fallbacks are part of the request because `query` tries them
+/// automatically, and each fallback may have its own context
+/// configuration (layout, no_diff, no_training): the caller composes
+/// the conversation of every endpoint it may reach.
+#[derive(Debug, Clone)]
 pub struct ApiRequest {
-    pub prompt: String,
-    pub message: String,
-    pub patch: String,
-    pub code: String,
-    pub git_diff: Option<String>,
-    pub training: String,
+    pub payloads: Vec<Vec<RequestPayload>>,
+}
+
+impl ApiRequest {
+    /// A request sending the same conversation to every variant of the
+    /// endpoint, and to every fallback.
+    pub fn new(messages: Vec<Message>) -> Self {
+        Self {
+            payloads: vec![vec![RequestPayload::Messages(messages)]],
+        }
+    }
+
+    /// The payloads of an endpoint of the chain. A missing entry falls
+    /// back to the last one, so a request built with `new` is shared by
+    /// every endpoint of the chain.
+    pub fn endpoint_payloads(&self, endpoint: usize) -> Option<&[RequestPayload]> {
+        let last = self.payloads.len().saturating_sub(1);
+        self.payloads.get(endpoint.min(last)).map(Vec::as_slice)
+    }
+
+    pub fn payload(&self, endpoint: usize, variant: usize) -> Option<&RequestPayload> {
+        let payloads = self.endpoint_payloads(endpoint)?;
+        let last = payloads.len().saturating_sub(1);
+        payloads.get(variant.min(last))
+    }
+
+    /// The conversation of a chat variant, or no messages for an empty
+    /// request or a non-chat payload. Query dispatch validates payload types.
+    pub fn messages(&self, endpoint: usize, variant: usize) -> &[Message] {
+        match self.payload(endpoint, variant) {
+            Some(RequestPayload::Messages(messages)) => messages,
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +84,7 @@ pub enum ApiRequestError {
     UsageLimitExceeded(Option<String>),
     ContentFilterRecitation,
     IncompleteGeneration,
+    InvalidMessageRole,
 }
 
 impl fmt::Display for ApiRequestError {
@@ -57,18 +97,9 @@ impl fmt::Display for ApiRequestError {
             },
             ApiRequestError::ContentFilterRecitation => write!(f, "Content filter: recitation"),
             ApiRequestError::IncompleteGeneration => write!(f, "Incomplete generation"),
+            ApiRequestError::InvalidMessageRole => write!(f, "Invalid message role"),
         }
     }
-}
-
-macro_rules! get_context_field {
-    ($endpoint_context:expr, $variant_context:expr, $field:ident, $default:expr) => {{
-        let endpoint_value = $endpoint_context
-            .as_ref()
-            .and_then(|context| context.$field.clone());
-        let variant_value = $variant_context.as_ref().and_then(|ctx| ctx.$field.clone());
-        endpoint_value.or(variant_value).unwrap_or($default)
-    }};
 }
 
 pub type ApiResponse = Vec<Vec<Result<ApiResponseEntry>>>;
@@ -178,7 +209,7 @@ impl ApiClient {
 
     /// Query the AI endpoint with the given prompt
     pub async fn query(&self, api_request: &ApiRequest) -> Result<(ApiResponse, Option<usize>)> {
-        let result = self.query_endpoint(api_request).await;
+        let result = self.query_endpoint(api_request, 0).await;
         let fallbacks = self.fallbacks();
 
         let mut last_error = match result {
@@ -197,7 +228,7 @@ impl ApiClient {
                 self.markers.clone(),
             )
             .with_user_agent(self.user_agent.clone());
-            match client.query_endpoint(api_request).await {
+            match client.query_endpoint(api_request, fallback_index + 1).await {
                 Ok(response) => {
                     if !response.iter().flatten().all(Result::is_err) {
                         return Ok((response, Some(fallback_index)));
@@ -212,12 +243,55 @@ impl ApiClient {
         Err(last_error)
     }
 
-    async fn query_endpoint(&self, api_request: &ApiRequest) -> Result<ApiResponse> {
+    async fn query_endpoint(
+        &self,
+        api_request: &ApiRequest,
+        endpoint_index: usize,
+    ) -> Result<ApiResponse> {
         match &self.endpoint.config {
-            EndpointTypeConfig::OpenAI { .. } => self.query_openai(api_request).await,
-            EndpointTypeConfig::Patchpal { .. } => self.query_patchpal(api_request).await,
-            EndpointTypeConfig::Anthropic { .. } => self.query_anthropic(api_request).await,
+            EndpointTypeConfig::OpenAI { .. } => {
+                Self::require_messages(api_request, endpoint_index)?;
+                self.query_openai(api_request, endpoint_index).await
+            }
+            EndpointTypeConfig::Anthropic { .. } => {
+                Self::require_messages(api_request, endpoint_index)?;
+                self.query_anthropic(api_request, endpoint_index).await
+            }
+            EndpointTypeConfig::Patchpal { .. } => {
+                Self::require_patchpal(api_request, endpoint_index)?;
+                self.query_patchpal(api_request, endpoint_index).await
+            }
         }
+    }
+
+    /// A chat endpoint only accepts conversations: the caller composes
+    /// the messages, this crate never sees patches, code or diffs.
+    fn require_messages(api_request: &ApiRequest, endpoint_index: usize) -> Result<()> {
+        if api_request.payloads.is_empty() {
+            bail!("Request is missing a payload");
+        }
+        if !matches!(
+            api_request.payload(endpoint_index, 0),
+            Some(RequestPayload::Messages(_))
+        ) {
+            bail!("Chat endpoint requires messages");
+        }
+        Ok(())
+    }
+
+    /// Patchpal is a flat JSON-RPC protocol that takes the raw patch and
+    /// code: it has no conversation to compose.
+    fn require_patchpal(api_request: &ApiRequest, endpoint_index: usize) -> Result<()> {
+        if api_request.payloads.is_empty() {
+            bail!("Request is missing a payload");
+        }
+        if !matches!(
+            api_request.payload(endpoint_index, 0),
+            Some(RequestPayload::Patchpal { .. })
+        ) {
+            bail!("Patchpal requires a typed patch/code payload");
+        }
+        Ok(())
     }
 
     async fn read_api_key(&self, api_key_file: &String) -> Result<String> {
@@ -361,46 +435,58 @@ impl ApiClient {
 
     async fn query_openai_variant(
         &self,
-        request: &ApiRequest,
+        messages: &[Message],
         variant: &EndpointVariants,
         no_chat: &bool,
         grammar: &Option<EndpointGrammar>,
         perplexity: &mut Vec<String>,
     ) -> Result<ApiResponseEntry> {
-        let mut chat = self.create_chat(request, variant);
+        // The perplexity re-query is the original request with the
+        // alternative text prefilled: without it the model would
+        // generate a different continuation and the prefix prepended
+        // to the response would be meaningless.
         let mut perplexity_search = None;
-        assert!(chat.len().is_multiple_of(2), "{}", chat.len());
         if !perplexity.is_empty() {
             perplexity_search = Some(perplexity.remove(0));
-            chat.push(perplexity_search.clone());
         }
         let mut payload = if !*no_chat {
-            let mut payload = serde_json::json!({ "messages": [], });
-            let messages = payload["messages"].as_array_mut().unwrap();
-            for (i, msg) in chat.iter().enumerate().filter(|(_, s)| s.is_some()) {
-                let role = if i == 0 {
-                    "system"
-                } else if i % 2 == 1 {
-                    "user"
-                } else {
-                    "assistant"
+            let mut payload = serde_json::json!({ "messages": [] });
+            let payload_messages = payload["messages"].as_array_mut().unwrap();
+            for msg in messages {
+                let role = match msg.role {
+                    MessageRole::System => "system",
+                    MessageRole::User => "user",
+                    MessageRole::Assistant => "assistant",
                 };
-                messages.push(serde_json::json!({
+                payload_messages.push(serde_json::json!({
                     "role": role,
-                    "content": msg
+                    "content": msg.content,
+                }));
+            }
+            if let Some(prefix) = &perplexity_search {
+                payload_messages.push(serde_json::json!({
+                    "role": "assistant",
+                    "content": prefix,
                 }));
             }
             payload
         } else {
-            let prompt = chat
+            // Legacy non-chat path: concatenate all messages with
+            // newlines, as before multi-turn was supported. The role
+            // is not spelled out: stock weights are not trained on
+            // role prefixes and the prompt is the same for every
+            // non-chat endpoint.
+            let mut prompt = messages
                 .iter()
-                .enumerate()
-                .filter(|(_, s)| s.is_some())
-                //.filter(|(i, s)| s.is_some() && (*i == 0 || i % 2 == 1))
-                .map(|(_, s)| s.as_ref().unwrap().clone())
+                .map(|msg| msg.content.clone())
                 .collect::<Vec<_>>()
                 .join("\n\n")
                 + "\n\n";
+            // Legacy completions have no assistant turn: the prefill
+            // is appended to the prompt.
+            if let Some(prefix) = &perplexity_search {
+                prompt.push_str(prefix);
+            }
             serde_json::json!({ "prompt": prompt })
         };
 
@@ -600,7 +686,11 @@ impl ApiClient {
             .await
     }
 
-    async fn query_openai(&self, request: &ApiRequest) -> Result<ApiResponse> {
+    async fn query_openai(
+        &self,
+        request: &ApiRequest,
+        endpoint_index: usize,
+    ) -> Result<ApiResponse> {
         let (variants, no_chat, grammar) = match &self.endpoint.config {
             EndpointTypeConfig::OpenAI {
                 variants,
@@ -619,12 +709,13 @@ impl ApiClient {
 
         let mut responses = Vec::new();
 
-        for variant in variants_list {
+        for (variant_index, variant) in variants_list.iter().enumerate() {
+            let messages = request.messages(endpoint_index, variant_index);
             let mut perplexity = Vec::<String>::new();
             let mut variant_responses = Vec::new();
             loop {
                 variant_responses.push(
-                    self.query_openai_variant(request, variant, no_chat, grammar, &mut perplexity)
+                    self.query_openai_variant(messages, variant, no_chat, grammar, &mut perplexity)
                         .await,
                 );
                 if perplexity.is_empty() {
@@ -639,21 +730,41 @@ impl ApiClient {
 
     async fn query_anthropic_variant(
         &self,
-        request: &ApiRequest,
+        messages: &[Message],
         variant: &EndpointVariants,
     ) -> Result<ApiResponseEntry> {
-        let chat = self.create_chat(request, variant);
-
+        // Anthropic expects a system message and a messages array.
+        // Extract system message from the first system-role message if present.
+        let mut system_msg = String::new();
+        let mut chat_messages: Vec<(&str, String)> = Vec::new();
+        for msg in messages {
+            let role_str = match msg.role {
+                MessageRole::System => "system",
+                MessageRole::User => "user",
+                MessageRole::Assistant => "assistant",
+            };
+            if msg.role == MessageRole::System {
+                if !system_msg.is_empty() {
+                    system_msg.push_str("\n\n");
+                }
+                system_msg.push_str(&msg.content);
+            } else {
+                chat_messages.push((role_str, msg.content.clone()));
+            }
+        }
         let mut payload = serde_json::json!({
-            "system": chat[0],
+            "system": system_msg,
             "messages": [],
         });
-        let messages = payload["messages"].as_array_mut().unwrap();
-        for (i, msg) in chat[1..].iter().enumerate().filter(|(_, s)| s.is_some()) {
-            let role = if i % 2 == 0 { "user" } else { "assistant" };
-            messages.push(serde_json::json!({
-                "role": role,
-                "content": [{"type": "text", "text": msg}]
+        let payload_messages = payload["messages"].as_array_mut().unwrap();
+        for (i, (role, content)) in chat_messages.iter().enumerate() {
+            let anthropic_role = if i % 2 == 0 { "user" } else { "assistant" };
+            if anthropic_role != *role {
+                bail!(ApiRequestError::InvalidMessageRole);
+            }
+            payload_messages.push(serde_json::json!({
+                "role": anthropic_role,
+                "content": [{"type": "text", "text": content}]
             }));
         }
 
@@ -750,7 +861,11 @@ impl ApiClient {
         ).await
     }
 
-    async fn query_anthropic(&self, request: &ApiRequest) -> Result<ApiResponse> {
+    async fn query_anthropic(
+        &self,
+        request: &ApiRequest,
+        endpoint_index: usize,
+    ) -> Result<ApiResponse> {
         let variants = match &self.endpoint.config {
             EndpointTypeConfig::Anthropic { variants, .. } => variants,
             _ => panic!("cannot happen"),
@@ -764,83 +879,12 @@ impl ApiClient {
 
         let mut responses = Vec::new();
 
-        for variant in variants_list {
-            responses.push(vec![self.query_anthropic_variant(request, variant).await]);
+        for (variant_index, variant) in variants_list.iter().enumerate() {
+            let messages = request.messages(endpoint_index, variant_index);
+            responses.push(vec![self.query_anthropic_variant(messages, variant).await]);
         }
 
         Ok(responses)
-    }
-
-    fn create_chat(&self, request: &ApiRequest, variant: &EndpointVariants) -> Vec<Option<String>> {
-        let mut chat = Vec::new();
-
-        let layout = get_context_field!(
-            &self.endpoint.context,
-            &variant.context,
-            layout,
-            EndpointContextLayout::default()
-        );
-        let no_diff = get_context_field!(&self.endpoint.context, &variant.context, no_diff, false);
-        let no_training =
-            get_context_field!(&self.endpoint.context, &variant.context, no_training, false);
-        let mut system_message = String::new();
-        let mut user_message = String::new();
-
-        let push = |s: &mut String, text: &str, need_newline: &mut bool| {
-            if *need_newline {
-                s.push_str("\n\n");
-            } else {
-                *need_newline = true;
-            }
-            s.push_str(text);
-        };
-
-        for (message, context) in [
-            (&mut system_message, layout.system_message),
-            (&mut user_message, layout.user_message),
-        ] {
-            let mut need_newline = false;
-            for element in context.into_iter() {
-                match element {
-                    EndpointContextElement::Prompt => {
-                        push(message, &request.prompt, &mut need_newline)
-                    }
-                    EndpointContextElement::Training => {
-                        if !no_training {
-                            push(message, &request.training, &mut need_newline)
-                        }
-                    }
-                    EndpointContextElement::Diff => {
-                        if !no_diff && let Some(git_diff) = &request.git_diff {
-                            push(message, git_diff, &mut need_newline)
-                        }
-                    }
-                }
-            }
-            assert!(!message.chars().next().is_some_and(char::is_whitespace));
-            assert!(!message.chars().last().is_some_and(char::is_whitespace));
-        }
-
-        if !user_message.is_empty() {
-            user_message.push_str("\n\n");
-        }
-        user_message.push_str(&request.message);
-
-        chat.push(Some(system_message));
-        chat.push(Some(user_message));
-
-        log::debug!("Chat[0]:\n{}", chat[0].as_ref().unwrap_or(&String::new()));
-        log::info!(
-            "{}",
-            chat.iter()
-                .enumerate()
-                .skip(1)
-                .filter(|(_, s)| s.is_some())
-                .map(|(i, s)| format!("Chat[{}]:\n{}", i, s.as_ref().unwrap()))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        chat
     }
 
     fn apply_parameters(
@@ -860,17 +904,28 @@ impl ApiClient {
         Ok(())
     }
 
-    async fn query_patchpal(&self, request: &ApiRequest) -> Result<ApiResponse> {
+    async fn query_patchpal(
+        &self,
+        request: &ApiRequest,
+        endpoint_index: usize,
+    ) -> Result<ApiResponse> {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/json"),
         );
 
+        // Serialize raw input directly, preserving every byte, including
+        // empty code and absent final newlines. Markers have no meaning here.
+        let (patch, code) = match request.payload(endpoint_index, 0) {
+            Some(RequestPayload::Patchpal { patch, code }) => (patch, code),
+            _ => bail!("Patchpal requires a typed patch/code payload"),
+        };
+
         let payload = serde_json::json!({"jsonrpc": "2.0",
                                          "method": "inference",
-                                         "params" : {"patch" : request.patch,
-                                                     "code" : request.code}});
+                                         "params" : {"patch" : patch,
+                                                     "code" : code}});
 
         let response_handler = |response_text: &str,
                                 _: &mut Vec<String>,
@@ -1075,7 +1130,8 @@ impl ApiClient {
                                 match api_error {
                                     ApiRequestError::ExceedContextSize
                                     | ApiRequestError::ContentFilterRecitation
-                                    | ApiRequestError::IncompleteGeneration => {
+                                    | ApiRequestError::IncompleteGeneration
+                                    | ApiRequestError::InvalidMessageRole => {
                                         // If it's a context size error, don't retry
                                         if let (Some(cache), Some(key)) =
                                             (&self.lmdb_cache, &cache_key)
@@ -1189,6 +1245,49 @@ mod tests {
         // A plain error is not a timeout.
         let error = anyhow::anyhow!("not a timeout");
         assert!(!ApiClient::is_request_timeout(&*error));
+    }
+
+    #[test]
+    fn test_api_request_messages_per_variant() {
+        let messages = vec![Message::new(MessageRole::User, "shared")];
+        let request = ApiRequest::new(messages.clone());
+        // A single conversation is shared by every variant.
+        for variant in 0..3 {
+            assert_eq!(request.messages(0, variant), messages.as_slice());
+        }
+
+        let v0 = vec![Message::new(MessageRole::User, "v0")];
+        let v1 = vec![Message::new(MessageRole::User, "v1")];
+        let request = ApiRequest {
+            payloads: vec![vec![
+                RequestPayload::Messages(v0.clone()),
+                RequestPayload::Messages(v1.clone()),
+            ]],
+        };
+        assert_eq!(request.messages(0, 0), v0.as_slice());
+        assert_eq!(request.messages(0, 1), v1.as_slice());
+        // A variant beyond the list falls back to the last conversation.
+        assert_eq!(request.messages(0, 2), v1.as_slice());
+    }
+
+    #[test]
+    fn test_api_request_messages_per_endpoint() {
+        // Each endpoint of the chain may have its own context, so the
+        // request carries a distinct conversation per endpoint.
+        let primary = vec![Message::new(MessageRole::User, "primary")];
+        let fallback = vec![Message::new(MessageRole::User, "fallback")];
+        let request = ApiRequest {
+            payloads: vec![
+                vec![RequestPayload::Messages(primary.clone())],
+                vec![RequestPayload::Messages(fallback.clone())],
+            ],
+        };
+        assert_eq!(request.messages(0, 0), primary.as_slice());
+        assert_eq!(request.messages(1, 0), fallback.as_slice());
+        // An endpoint beyond the list falls back to the last one, so a
+        // request built with `new` is shared by every endpoint.
+        assert_eq!(request.messages(2, 0), fallback.as_slice());
+        assert!(ApiRequest::new(primary).payload(5, 0).is_some());
     }
 
     #[test]

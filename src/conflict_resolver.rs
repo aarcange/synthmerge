@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later OR AGPL-3.0-or-later
 // Copyright (C) 2025-2026  Red Hat, Inc.
 
+use crate::context;
 use anyhow::Result;
 use futures::future::select_all;
 use regex::Regex;
@@ -8,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use synthcore::conflict::{CommitType, Conflict, ResolvedConflict};
 use synthcore::diff::create_diff;
-use synthllm::api_client::{ApiClient, ApiRequest, ApiResponse};
+use synthllm::api_client::{ApiClient, ApiRequest, ApiResponse, RequestPayload};
 use synthllm::config::{Config, EndpointConfig, EndpointTypeConfig};
 use synthllm::lmdb_cache::{ApiCache, LmdbCacheImpl};
 use synthllm::markers::PatchedCodeMarkers;
@@ -184,17 +185,13 @@ impl<'a> ConflictResolver<'a> {
                     env!("CARGO_PKG_VERSION")
                 ))
                 .with_fallbacks(self.fallbacks);
-                let message = self.create_message(&patch, &code);
-                let git_diff = self.create_git_diff(conflict);
-                let training = Self::create_training();
-                let api_request = ApiRequest {
-                    prompt: prompt.clone(),
-                    training,
-                    message,
-                    patch: patch.clone(),
-                    code: code.clone(),
-                    git_diff,
-                };
+                let api_request = Self::endpoint_request(
+                    endpoint,
+                    &prompt,
+                    &patch,
+                    &code,
+                    self.create_git_diff(conflict).as_deref(),
+                )?;
                 let handle = tokio::spawn(async move {
                     let result = client.query(&api_request).await;
                     (result, endpoint_index)
@@ -838,22 +835,75 @@ static inline struct feat *get_special_something(double option, struct device *d
         )
     }
 
-    fn create_message(&self, patch: &String, code: &String) -> String {
-        let patch_str = format!(
-            r#"{patch_start}
-{patch}{patch_end}"#,
+    fn wrap_patch(patch: &str) -> String {
+        format!(
+            "{fence}\n{patch_start}\n{patch}{patch_end}\n{fence}",
+            fence = Self::FENCE,
             patch_start = Self::PATCH_START,
             patch_end = Self::PATCH_END,
-        );
-        let code_str = format!(
-            r#"{code_start}
-{code}{code_end}"#,
+            patch = patch,
+        )
+    }
+
+    fn wrap_code(code: &str) -> String {
+        format!(
+            "{fence}\n{code_start}\n{code}{code_end}\n{fence}",
+            fence = Self::FENCE,
             code_start = Self::CODE_START,
             code_end = Self::CODE_END,
-        );
-        let patch_str = format!("{fence}\n{patch_str}\n{fence}", fence = Self::FENCE);
-        let code_str = format!("{fence}\n{code_str}\n{fence}", fence = Self::FENCE);
-        format!("{}\n\n{}\n", patch_str, code_str)
+            code = code,
+        )
+    }
+
+    /// Build the request for `endpoint` and its fallbacks, composing one
+    /// conversation per variant from the endpoint/variant context
+    /// configuration.
+    ///
+    /// The fallbacks are part of the request because `ApiClient::query`
+    /// tries them automatically when every variant of the endpoint
+    /// fails, and each fallback may have its own context configuration.
+    ///
+    /// Patchpal receives the raw patch and code, since that is its
+    /// protocol; chat endpoints receive messages only, so `synthllm`
+    /// has no knowledge of patches, code or diffs.
+    fn endpoint_request(
+        endpoint: &EndpointConfig,
+        prompt: &str,
+        patch: &str,
+        code: &str,
+        git_diff: Option<&str>,
+    ) -> Result<ApiRequest> {
+        let training = Self::create_training();
+        let wrapped_patch = Self::wrap_patch(patch);
+        let wrapped_code = Self::wrap_code(code);
+        let content = context::ContextContent {
+            prompt,
+            git_diff,
+            training: &training,
+            patch: &wrapped_patch,
+            code: &wrapped_code,
+        };
+        let payloads = endpoint
+            .chain()
+            .map(|endpoint| {
+                if matches!(endpoint.config, EndpointTypeConfig::Patchpal { .. }) {
+                    // Patchpal takes the raw patch and code: wrapping them
+                    // in chat markers would change its protocol.
+                    return Ok(vec![RequestPayload::Patchpal {
+                        patch: patch.to_string(),
+                        code: code.to_string(),
+                    }]);
+                }
+                endpoint
+                    .variants()
+                    .map(|variant| {
+                        context::create_messages(endpoint, &variant, &content)
+                            .map(RequestPayload::Messages)
+                    })
+                    .collect()
+            })
+            .collect::<Result<_>>()?;
+        Ok(ApiRequest { payloads })
     }
 
     /// Parse the API response into 3 solutions

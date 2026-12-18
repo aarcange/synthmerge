@@ -4,6 +4,7 @@
 use crate::gcp_auth;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 
@@ -114,6 +115,37 @@ pub enum EndpointTypeConfig {
 
 fn default_n_beams() -> u32 {
     3
+}
+
+impl EndpointConfig {
+    /// The endpoint followed by its fallbacks, in the order they are
+    /// meant to be tried.
+    pub fn chain(&self) -> impl Iterator<Item = &EndpointConfig> {
+        std::iter::once(self).chain(self.fallbacks.iter())
+    }
+
+    /// The variants of the endpoint, in configuration order.
+    ///
+    /// An endpoint that declares no variants has a single default one,
+    /// so the iterator is never empty. `Config::load` rejects an empty
+    /// `variants` list, but a directly deserialized `EndpointConfig`
+    /// may still carry one: it is treated like an absent list.
+    ///
+    /// The declared variants are borrowed; only the implicit default
+    /// one is owned.
+    pub fn variants(&self) -> impl Iterator<Item = Cow<'_, EndpointVariants>> + '_ {
+        let declared = match &self.config {
+            EndpointTypeConfig::OpenAI { variants, .. }
+            | EndpointTypeConfig::Anthropic { variants, .. } => variants.as_deref(),
+            EndpointTypeConfig::Patchpal { .. } => None,
+        };
+        let declared = declared.filter(|variants| !variants.is_empty());
+        let nr = declared.map_or(1, <[EndpointVariants]>::len);
+        (0..nr).map(move |i| match declared {
+            Some(variants) => Cow::Borrowed(&variants[i]),
+            None => Cow::Owned(EndpointVariants::default()),
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -552,6 +584,35 @@ mod tests {
 
     fn make(yaml: &str) -> EndpointConfig {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn test_variants_iterator() {
+        // An endpoint that declares no variants has a single default one.
+        for yaml in [
+            "name: e\nurl: u\ntype: openai\n",
+            "name: e\nurl: u\ntype: anthropic\n",
+            "name: e\nurl: u\ntype: patchpal\n",
+        ] {
+            let endpoint = make(yaml);
+            let variants: Vec<_> = endpoint.variants().collect();
+            assert_eq!(variants.len(), 1, "{yaml}");
+            assert_eq!(variants[0].name.as_deref(), None);
+        }
+
+        // The declared variants are yielded in configuration order.
+        let endpoint =
+            make("name: e\nurl: u\ntype: openai\nvariants:\n  - name: first\n  - name: second\n");
+        let names: Vec<String> = endpoint
+            .variants()
+            .map(|variant| variant.name.as_deref().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(names, ["first", "second"]);
+
+        // An empty list is rejected by Config::load, but a directly
+        // deserialized endpoint must not yield zero variants.
+        let endpoint = make("name: e\nurl: u\ntype: openai\nvariants: []\n");
+        assert_eq!(endpoint.variants().count(), 1);
     }
 
     #[test]

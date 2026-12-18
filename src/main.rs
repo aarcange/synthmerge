@@ -8,6 +8,7 @@ use synthcore::git_utils::{ContextLines, GitUtils, ResolutionMode};
 use synthllm::config::Config;
 
 mod conflict_resolver;
+mod context;
 #[cfg(feature = "telemetry")]
 mod telemetry;
 
