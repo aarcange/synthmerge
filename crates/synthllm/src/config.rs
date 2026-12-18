@@ -369,6 +369,15 @@ impl Config {
                 path.display()
             ));
         }
+        if endpoint.context.is_some()
+            && matches!(endpoint.config, EndpointTypeConfig::Patchpal { .. })
+        {
+            return Err(anyhow::anyhow!(
+                "Endpoint {} in config file {} has context set but context layout is not supported for patchpal endpoints",
+                index,
+                path.display()
+            ));
+        }
         if let EndpointTypeConfig::OpenAI { variants, .. }
         | EndpointTypeConfig::Anthropic { variants, .. } = &endpoint.config
         {
@@ -443,6 +452,13 @@ impl Config {
         endpoint_context: &Option<EndpointContext>,
     ) -> Result<()> {
         if let Some(variants_list) = variants_list {
+            if variants_list.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "Endpoint {} in config file {} has an empty variants list; omit variants to use the default variant",
+                    endpoint_index,
+                    path.display()
+                ));
+            }
             // Check that all variant names are unique
             let mut seen_variants = std::collections::HashSet::new();
             // Collect all keys from endpoint.json
@@ -764,6 +780,59 @@ read_timeout: 1000
         assert!(Config::validate_endpoint(&endpoint, 0, Path::new("test.yaml")).is_err());
     }
 
+    #[test]
+    fn test_context_rejected_for_patchpal() {
+        // no_diff in context
+        let yaml = r#"
+endpoints:
+  - name: test
+    url: https://example.com
+    type: patchpal
+    context:
+      no_diff: true
+"#;
+        let err = load_err(yaml);
+        assert!(
+            err.to_string()
+                .contains("context layout is not supported for patchpal"),
+            "{err}"
+        );
+
+        // layout in context
+        let yaml = r#"
+endpoints:
+  - name: test
+    url: https://example.com
+    type: patchpal
+    context:
+      layout:
+        system_message: [prompt]
+        user_message: [training, diff]
+"#;
+        let err = load_err(yaml);
+        assert!(
+            err.to_string()
+                .contains("context layout is not supported for patchpal"),
+            "{err}"
+        );
+
+        // no_training in context
+        let yaml = r#"
+endpoints:
+  - name: test
+    url: https://example.com
+    type: patchpal
+    context:
+      no_training: true
+"#;
+        let err = load_err(yaml);
+        assert!(
+            err.to_string()
+                .contains("context layout is not supported for patchpal"),
+            "{err}"
+        );
+    }
+
     fn load_err(yaml: &str) -> anyhow::Error {
         Config::load_from_str(yaml, Path::new("config.yaml")).expect_err("config must fail")
     }
@@ -873,6 +942,41 @@ endpoints:
 "#;
         let err = load_err(yaml);
         assert!(err.to_string().contains("invalid variant name"), "{err}");
+    }
+
+    #[test]
+    fn test_empty_variants_rejected() {
+        for protocol in ["openai", "anthropic"] {
+            for fallback in [false, true] {
+                let yaml = if !fallback {
+                    format!(
+                        r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: {protocol}
+    variants: []
+"#
+                    )
+                } else {
+                    format!(
+                        r#"
+endpoints:
+  - name: main
+    url: https://example.com
+    type: {protocol}
+    fallbacks:
+      - name: fallback
+        url: https://example.com
+        type: {protocol}
+        variants: []
+"#
+                    )
+                };
+                let err = load_err(&yaml);
+                assert!(err.to_string().contains("empty variants list"), "{err:#}");
+            }
+        }
     }
 
     #[test]
