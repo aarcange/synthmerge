@@ -1,6 +1,6 @@
 [package]
 name = "synthcore"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Git, hunk and patch-location utilities"
 repository = "https://gitlab.com/aarcange/synthmerge"
