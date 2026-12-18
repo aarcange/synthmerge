@@ -39,6 +39,10 @@ struct TestResult {
     error: bool,
     patch_commit_hash: String,
     code_commit_hash: String,
+    /// Set only on a format-retry record: it is a statistic, not an
+    /// accuracy result of the model.
+    format_retries: Option<usize>,
+    parsed_retries: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -74,6 +78,8 @@ struct ModelStats {
 pub struct Bench {
     results: Vec<TestResult>,
     model_stats: HashMap<String, ModelStats>,
+    /// Format-retry statistics per model: (retries issued, retries that parsed).
+    retry_stats: HashMap<String, (usize, usize)>,
     git_diffs: HashMap<String, Option<String>>,
     line_number_re: regex::Regex,
 }
@@ -92,6 +98,7 @@ impl Bench {
         Bench {
             results: Vec::new(),
             model_stats: HashMap::new(),
+            retry_stats: HashMap::new(),
             git_diffs: HashMap::new(),
             line_number_re: Self::line_number_regex(),
         }
@@ -177,6 +184,7 @@ impl Bench {
         }
         let mut model_durations = HashMap::new();
         let mut model_errors = HashMap::new();
+        let mut format_retries = HashMap::<String, (usize, usize)>::new();
 
         // Collect all results by model
         for result in self
@@ -185,6 +193,14 @@ impl Bench {
             .filter(|x| args.max_entries.is_none() || x.entry_index < args.max_entries.unwrap())
         {
             let model = &result.model;
+            // A format-retry record is a statistic, not an evaluation of
+            // the model: it must not count as an attempt.
+            if let Some(retries) = result.format_retries {
+                let (total, parsed) = format_retries.entry(model.to_string()).or_default();
+                *total += retries;
+                *parsed += result.parsed_retries.unwrap_or_default();
+                continue;
+            }
             *model_totals.entry(model.clone()).or_insert(0) += 1;
             if result.correct {
                 *model_correct.entry(model.clone()).or_insert(0) += 1;
@@ -418,11 +434,15 @@ impl Bench {
                 },
             );
         }
+        self.retry_stats = format_retries;
         self.print_results();
     }
 
     fn print_results(&self) {
         println!("\n=== MODEL ACCURACY RESULTS ===");
+        // A model with retry statistics always has at least one evaluation
+        // row (see process_results), so an empty model_stats means there is
+        // nothing to report at all.
         if self.model_stats.is_empty() {
             println!("No results available");
             return;
@@ -463,6 +483,7 @@ impl Bench {
                     stats.total
                 );
             }
+            Self::print_retry_stats(&self.retry_stats, model);
             if stats.avg_input_tokens.is_finite() {
                 println!("  Average input tokens: {:.2}", stats.avg_input_tokens);
             }
@@ -490,6 +511,14 @@ impl Bench {
                     );
                 }
             }
+        }
+    }
+
+    fn print_retry_stats(retry_stats: &HashMap<String, (usize, usize)>, model: &str) {
+        if let Some(&(total, parsed)) = retry_stats.get(model)
+            && total > 0
+        {
+            println!("  Format retries: {parsed}/{total} parsed");
         }
     }
 
@@ -560,11 +589,17 @@ impl Bench {
             .enumerate()
             .take(args.max_entries.unwrap_or(usize::MAX))
         {
-            // Skip entries that are already processed
+            // Skip entries that are already processed. A format-retry
+            // record is not an evaluation of the model, so it must not
+            // make an entry look complete.
             if self
                 .results
                 .iter()
-                .filter(|r| model_names.contains(&r.model) && r.entry_index == i)
+                .filter(|r| {
+                    r.format_retries.is_none()
+                        && model_names.contains(&r.model)
+                        && r.entry_index == i
+                })
                 .count()
                 >= model_names.len()
             {
@@ -632,6 +667,8 @@ impl Bench {
                             error: true,
                             patch_commit_hash: entry.patch_commit_hash.clone(),
                             code_commit_hash: entry.code_commit_hash.clone(),
+                            format_retries: None,
+                            parsed_retries: None,
                         };
                         for _ in 0..*error_count {
                             self.results.push(test_result.clone());
@@ -657,8 +694,32 @@ impl Bench {
                             error: false,
                             patch_commit_hash: entry.patch_commit_hash.clone(),
                             code_commit_hash: entry.code_commit_hash.clone(),
+                            format_retries: None,
+                            parsed_retries: None,
                         };
                         self.results.push(test_result);
+                    }
+                    // A format-retry record is a statistic, not an
+                    // evaluation of the model: the accuracy fields are
+                    // left empty and the row is skipped by the stats.
+                    for (model, attempts) in resolved_errors.model_attempts {
+                        self.results.push(TestResult {
+                            entry_index: i,
+                            model,
+                            correct: false,
+                            correct_aligned: false,
+                            correct_stripped: false,
+                            duration: 0.0,
+                            input_tokens: None,
+                            output_tokens: None,
+                            logprob: None,
+                            failed_patched_code: None,
+                            error: false,
+                            patch_commit_hash: entry.patch_commit_hash.clone(),
+                            code_commit_hash: entry.code_commit_hash.clone(),
+                            format_retries: Some(attempts.retries),
+                            parsed_retries: Some(attempts.parsed_retries),
+                        });
                     }
                     resolved_conflicts
                 }
@@ -684,6 +745,8 @@ impl Bench {
                         error: true,
                         patch_commit_hash: entry.patch_commit_hash.clone(),
                         code_commit_hash: entry.code_commit_hash.clone(),
+                        format_retries: None,
+                        parsed_retries: None,
                     }
                 } else {
                     let first_conflict = &deduplicated_conflicts[0];
@@ -710,6 +773,8 @@ impl Bench {
                         error: false,
                         patch_commit_hash: entry.patch_commit_hash.clone(),
                         code_commit_hash: entry.code_commit_hash.clone(),
+                        format_retries: None,
+                        parsed_retries: None,
                     }
                 };
                 self.results.push(ai_consensus_result);
@@ -919,6 +984,52 @@ impl Bench {
 mod tests {
     use super::*;
 
+    fn bench_args() -> BenchArgs {
+        use clap::Parser;
+        BenchArgs::parse_from([
+            "bench",
+            "-d",
+            "test.csv",
+            "-k",
+            "checkpoint.csv",
+            "--git-dirs",
+            "/",
+        ])
+    }
+
+    #[test]
+    fn test_format_retry_rows_are_not_accuracy_results() {
+        let mut bench = Bench::new();
+        let result = |model: &str, format_retries: Option<usize>| TestResult {
+            entry_index: 0,
+            model: model.to_string(),
+            correct: format_retries.is_none(),
+            correct_aligned: format_retries.is_none(),
+            correct_stripped: format_retries.is_none(),
+            duration: 0.0,
+            input_tokens: None,
+            output_tokens: None,
+            logprob: None,
+            failed_patched_code: None,
+            error: false,
+            patch_commit_hash: "abc123".to_string(),
+            code_commit_hash: "def456^".to_string(),
+            format_retries,
+            parsed_retries: format_retries.map(|_| 1),
+        };
+        bench.results.push(result("m", None));
+        // A format-retry record of the same model: it must not count as
+        // a second attempt, nor as a second correct answer.
+        bench.results.push(result("m", Some(2)));
+        bench.calculate_stats(&bench_args());
+        let stats = &bench.model_stats["m"];
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.correct, 1);
+        // The retry statistic is aggregated separately from the accuracy
+        // stats so it can print in the model's block.
+        assert_eq!(bench.retry_stats["m"], (2, 1));
+    }
+
     /// Round-trip through the same csv Writer/Reader used by
     /// save_checkpoint/load_checkpoint.
     #[test]
@@ -938,6 +1049,8 @@ mod tests {
                 error: false,
                 patch_commit_hash: "abc123".to_string(),
                 code_commit_hash: "def456^".to_string(),
+                format_retries: None,
+                parsed_retries: None,
             },
             TestResult {
                 entry_index: 42,
@@ -955,6 +1068,26 @@ mod tests {
                 error: false,
                 patch_commit_hash: "0123456789abcdef".to_string(),
                 code_commit_hash: "fedcba9876543210^".to_string(),
+                format_retries: None,
+                parsed_retries: None,
+            },
+            // A format-retry record: a statistic, not an evaluation.
+            TestResult {
+                entry_index: 42,
+                model: "endpoint (variant|#1, $2)".to_string(),
+                patch_commit_hash: "0123456789abcdef".to_string(),
+                code_commit_hash: "fedcba9876543210^".to_string(),
+                format_retries: Some(3),
+                parsed_retries: Some(2),
+                correct: false,
+                correct_aligned: false,
+                correct_stripped: false,
+                duration: 0.0,
+                input_tokens: None,
+                output_tokens: None,
+                logprob: None,
+                failed_patched_code: None,
+                error: false,
             },
         ];
 

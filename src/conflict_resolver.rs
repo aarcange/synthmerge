@@ -17,9 +17,31 @@ use synthllm::lmdb_cache::{ApiCache, LmdbCacheImpl};
 use synthllm::markers::PatchedCodeMarkers;
 use synthllm::prob;
 
+/// Format-retry counters of a single model: how many retries were
+/// issued because its answer did not parse, and how many of them
+/// produced a parseable answer.
+#[derive(Debug)]
+pub struct ModelAttempts {
+    pub retries: usize,
+    pub parsed_retries: usize,
+}
+
+/// The outcome of a query of an endpoint chain: the response of every
+/// variant, the fallback that answered (if any) and the variants that
+/// were retried because their answer did not parse.
+struct QueryOutcome {
+    response: ApiResponse,
+    fallback: Option<usize>,
+    /// The index of every retried variant, with whether the retry
+    /// produced a parseable answer.
+    retried: Vec<(usize, bool)>,
+}
+
+#[derive(Debug)]
 pub struct ResolverErrors {
     pub errors: HashMap<String, usize>,
     pub retry_files: HashSet<String>,
+    pub model_attempts: HashMap<String, ModelAttempts>,
 }
 
 pub struct ConflictResolver<'a> {
@@ -118,6 +140,7 @@ impl<'a> ConflictResolver<'a> {
         let mut resolver_errors = ResolverErrors {
             errors: HashMap::new(),
             retry_files: HashSet::new(),
+            model_attempts: HashMap::new(),
         };
 
         let nr_conflicts: usize = conflicts.values().map(|c| c.len()).sum();
@@ -225,11 +248,29 @@ impl<'a> ConflictResolver<'a> {
                 futures = remaining;
                 match result {
                     Ok((result, endpoint_index)) => {
-                        let (result, fallback) = match result {
-                            Ok((result, fallback)) => (Ok(result), fallback),
-                            Err(e) => (Err(e), None),
+                        let (result, fallback, retried) = match result {
+                            Ok(outcome) => {
+                                (Ok(outcome.response), outcome.fallback, outcome.retried)
+                            }
+                            Err(e) => (Err(e), None, Vec::new()),
                         };
                         let endpoint = self.resolve_endpoint(endpoints, endpoint_index, fallback);
+                        // Attribute the format retries to the model that
+                        // answered: when the fallback answered, the
+                        // retry continued the fallback's conversation.
+                        for (variant, parsed) in retried {
+                            let model = Self::get_model_name(endpoint, variant, 0);
+                            let attempts = resolver_errors.model_attempts.entry(model).or_insert(
+                                ModelAttempts {
+                                    retries: 0,
+                                    parsed_retries: 0,
+                                },
+                            );
+                            attempts.retries += 1;
+                            if parsed {
+                                attempts.parsed_retries += 1;
+                            }
+                        }
                         println!(
                             " - {}{}",
                             endpoint.name,
@@ -1062,17 +1103,26 @@ static inline struct feat *get_special_something(double option, struct device *d
         endpoint: &EndpointConfig,
         start_regex: &Regex,
         end_regex: &Regex,
-    ) -> Result<(ApiResponse, Option<usize>)> {
+    ) -> Result<QueryOutcome> {
         let (mut response, fallback) = client.query(api_request).await?;
+        let mut retried = Vec::new();
 
         // The chain index of the endpoint that answered: 0 is the
         // endpoint itself, 1.. are its fallbacks in configuration order.
         let endpoint_index = fallback.map_or(0, |fallback| fallback + 1);
         let Some(answered_by) = endpoint.chain().nth(endpoint_index) else {
-            return Ok((response, fallback));
+            return Ok(QueryOutcome {
+                response,
+                fallback,
+                retried,
+            });
         };
         if !answered_by.supports_multi_turn() {
-            return Ok((response, fallback));
+            return Ok(QueryOutcome {
+                response,
+                fallback,
+                retried,
+            });
         }
 
         for (variant, entries) in response.iter_mut().enumerate() {
@@ -1105,23 +1155,32 @@ static inline struct feat *get_special_something(double option, struct device *d
                 " - {} retrying (parse failure){}",
                 answered_by.name, variant_pipe
             );
-            match client
+            let parsed = match client
                 .query_variant(&RequestPayload::Messages(retry), endpoint_index, variant)
                 .await
             {
                 Ok(retry) if !retry.entries.iter().all(Result::is_err) => {
+                    let parsed = Self::variant_answered(&retry.entries, start_regex, end_regex);
                     *entries = retry.entries;
+                    parsed
                 }
                 Ok(_) => {
                     log::warn!("Retry of {} produced no usable answer", model);
+                    false
                 }
                 Err(e) => {
                     log::warn!("Retry of {} failed: {:#}", model, e);
+                    false
                 }
-            }
+            };
+            retried.push((variant, parsed));
         }
 
-        Ok((response, fallback))
+        Ok(QueryOutcome {
+            response,
+            fallback,
+            retried,
+        })
     }
 }
 
@@ -1274,7 +1333,7 @@ mod tests {
         }
     }
 
-    async fn query(endpoint: &EndpointConfig) -> (ApiResponse, Option<usize>) {
+    async fn query(endpoint: &EndpointConfig) -> QueryOutcome {
         let client = ApiClient::new(
             endpoint.clone(),
             None,
@@ -1393,9 +1452,14 @@ mod tests {
             }
         });
         let endpoint = server.endpoint("primary");
-        let (response, fallback) = query(&endpoint).await;
+        let QueryOutcome {
+            response,
+            fallback,
+            retried,
+        } = query(&endpoint).await;
         assert!(fallback.is_none());
         assert!(answered(&response));
+        assert_eq!(retried, [(0, true)]);
         let requests = server.requests();
         assert_eq!(requests.len(), 2);
         let retry = requests[1]["messages"].as_array().unwrap();
@@ -1434,9 +1498,15 @@ mod tests {
         });
         let mut endpoint = server.endpoint("primary");
         endpoint.fallbacks.push(server.endpoint("fallback"));
-        let (response, fallback) = query(&endpoint).await;
+        let QueryOutcome {
+            response,
+            fallback,
+            retried,
+        } = query(&endpoint).await;
         assert_eq!(fallback, Some(0));
         assert!(answered(&response));
+        // The retry continued the fallback's conversation.
+        assert_eq!(retried, [(0, true)]);
         let requests = server.requests();
         assert_eq!(
             requests
@@ -1471,13 +1541,50 @@ mod tests {
             }
         });
         let endpoint = server.endpoint("primary");
-        let (response, fallback) = query(&endpoint).await;
+        let QueryOutcome {
+            response,
+            fallback,
+            retried,
+        } = query(&endpoint).await;
         assert!(fallback.is_none());
+        // The retry was issued but did not parse.
+        assert_eq!(retried, [(0, false)]);
         assert_eq!(
             response[0][0].as_ref().unwrap().response,
             "original malformed"
         );
         assert_eq!(server.requests().len(), 2);
+    }
+
+    fn local_config(endpoints: Vec<EndpointConfig>) -> Config {
+        serde_json::from_value(json!({ "endpoints": endpoints })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_benchmark_counts_format_retries() {
+        // "good" parses after the retry, "bad" does not: the counters
+        // must tell the retries issued from the retries that succeeded.
+        let server = FakeOpenAi::new(|request| {
+            let retry = request["messages"].as_array().unwrap().len() > 2;
+            if request["model"] == "good" && retry {
+                openai_reply(&usable_answer(), "stop")
+            } else {
+                openai_reply("malformed", "stop")
+            }
+        });
+        let config = local_config(vec![server.endpoint("good"), server.endpoint("bad")]);
+        let resolver = ConflictResolver::new(&config, None, true, None, false, false);
+        let conflict = Conflict {
+            file_path: "a.c".to_string(),
+            ..Default::default()
+        };
+        let conflicts = BTreeMap::from([(conflict.file_path.clone(), vec![conflict])]);
+        let (resolved, errors) = resolver.resolve_conflicts(&conflicts, &[]).await.unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(errors.model_attempts["good"].retries, 1);
+        assert_eq!(errors.model_attempts["good"].parsed_retries, 1);
+        assert_eq!(errors.model_attempts["bad"].retries, 1);
+        assert_eq!(errors.model_attempts["bad"].parsed_retries, 0);
     }
 
     #[tokio::test]
@@ -1490,7 +1597,10 @@ mod tests {
         if let EndpointTypeConfig::OpenAI { no_chat, .. } = &mut endpoint.config {
             *no_chat = true;
         }
-        let (response, _) = query(&endpoint).await;
+        let QueryOutcome {
+            response, retried, ..
+        } = query(&endpoint).await;
+        assert!(retried.is_empty());
         assert_eq!(
             response[0][0].as_ref().unwrap().response,
             "malformed completion"
