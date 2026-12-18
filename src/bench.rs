@@ -525,7 +525,8 @@ impl Bench {
 
         let model_names = self.get_all_model_names(config);
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        const CAPACITY: usize = 2;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(CAPACITY);
         tokio::spawn(async move {
             loop {
                 let exit_code;
@@ -533,16 +534,22 @@ impl Bench {
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                         .unwrap();
                 tokio::select! {
-                   _ = tokio::signal::ctrl_c() => {
-                       exit_code = 130;
-                   }
-                   _ = sigterm.recv() => {
-                       exit_code = 143;
-                   }
+                    _ = tokio::signal::ctrl_c() => {
+                        exit_code = 130;
+                        if tx.capacity() < CAPACITY {
+                            println!(" Enable verbose streaming...");
+                            synthllm::stream_accumulator::enable_verbose_streaming();
+                        };
+                    }
+                    _ = sigterm.recv() => {
+                        exit_code = 143;
+                    }
+                }
+                if tx.capacity() == CAPACITY {
+                    println!(" Saving checkpoint and exiting...");
                 }
                 tx.try_send(exit_code)
                     .unwrap_or_else(|_| std::process::exit(exit_code));
-                println!(" Saving checkpoint and exiting...");
             }
         });
 

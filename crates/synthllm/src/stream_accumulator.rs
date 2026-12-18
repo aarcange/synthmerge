@@ -3,6 +3,20 @@
 
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Global flag set by `enable_verbose_streaming()` to make the
+/// `StreamAccumulator` log all incoming content at warn level. Used
+/// to dump the remaining output after a signal (e.g. C^c) so the user
+/// can see what the model was generating.
+static VERBOSE_STREAMING: AtomicBool = AtomicBool::new(false);
+
+/// Make the currently active `StreamAccumulator` log all content it
+/// receives at warn level until the stream ends. Call this from a
+/// signal handler before exiting.
+pub fn enable_verbose_streaming() {
+    VERBOSE_STREAMING.store(true, Ordering::Relaxed);
+}
 
 /// Rebuilds a non-streaming response body from SSE events so that
 /// the existing response handlers keep working unchanged.
@@ -109,9 +123,15 @@ impl StreamAccumulator {
             return;
         };
         if let Some(t) = c.pointer("/delta/content").and_then(Value::as_str) {
+            if VERBOSE_STREAMING.load(Ordering::Relaxed) {
+                log::warn!("{}", t);
+            }
             self.content.push_str(t);
         }
         if let Some(t) = c.get("text").and_then(Value::as_str) {
+            if VERBOSE_STREAMING.load(Ordering::Relaxed) {
+                log::warn!("{}", t);
+            }
             self.text.get_or_insert_with(String::new).push_str(t);
         }
         if let Some(fr) = c.get("finish_reason").and_then(Value::as_str) {
@@ -152,11 +172,17 @@ impl StreamAccumulator {
                 match delta.get("type").and_then(Value::as_str) {
                     Some("text_delta") => {
                         if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                            if VERBOSE_STREAMING.load(Ordering::Relaxed) {
+                                log::warn!("{}", t);
+                            }
                             Self::append(block, "text", t);
                         }
                     }
                     Some("thinking_delta") => {
                         if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
+                            if VERBOSE_STREAMING.load(Ordering::Relaxed) {
+                                log::warn!("{}", t);
+                            }
                             Self::append(block, "thinking", t);
                         }
                     }
