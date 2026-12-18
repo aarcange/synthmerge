@@ -589,20 +589,8 @@ impl Bench {
             .enumerate()
             .take(args.max_entries.unwrap_or(usize::MAX))
         {
-            // Skip entries that are already processed. A format-retry
-            // record is not an evaluation of the model, so it must not
-            // make an entry look complete.
-            if self
-                .results
-                .iter()
-                .filter(|r| {
-                    r.format_retries.is_none()
-                        && model_names.contains(&r.model)
-                        && r.entry_index == i
-                })
-                .count()
-                >= model_names.len()
-            {
+            // Skip entries that are already processed
+            if self.entry_completed(i, &model_names) {
                 continue;
             }
 
@@ -827,6 +815,28 @@ impl Bench {
         Ok(())
     }
 
+    /// Whether every expected model of the entry was already evaluated.
+    ///
+    /// The models are counted once each: a model that produced several
+    /// rows (e.g. one per resolved conflict, or one per error) must not
+    /// stand in for a model that never ran. A format-retry record is a
+    /// statistic, not an evaluation, so it does not complete an entry.
+    fn entry_completed(
+        &self,
+        entry_index: usize,
+        model_names: &std::collections::HashSet<String>,
+    ) -> bool {
+        let completed: std::collections::HashSet<&str> = self
+            .results
+            .iter()
+            .filter(|r| r.format_retries.is_none() && r.entry_index == entry_index)
+            .map(|r| r.model.as_str())
+            .collect();
+        model_names
+            .iter()
+            .all(|model| completed.contains(model.as_str()))
+    }
+
     fn git_show_dirs(
         &self,
         dirs: &[String],
@@ -995,6 +1005,56 @@ mod tests {
             "--git-dirs",
             "/",
         ])
+    }
+
+    #[test]
+    fn test_entry_completed_requires_distinct_expected_models() {
+        let mut bench = Bench::new();
+        let model_names = std::collections::HashSet::from([
+            "primary (variant)".to_string(),
+            "second (#1)".to_string(),
+        ]);
+        let result = |entry_index, model: &str, error: bool| TestResult {
+            entry_index,
+            model: model.to_string(),
+            correct: !error,
+            correct_aligned: !error,
+            correct_stripped: !error,
+            duration: 0.0,
+            input_tokens: None,
+            output_tokens: None,
+            logprob: None,
+            failed_patched_code: None,
+            error,
+            patch_commit_hash: "abc123".to_string(),
+            code_commit_hash: "def456^".to_string(),
+            format_retries: None,
+            parsed_retries: None,
+        };
+
+        // Two rows of the same model are one model: they must not stand
+        // in for the model that never ran.
+        bench.results.push(result(0, "primary (variant)", true));
+        bench.results.push(result(0, "primary (variant)", true));
+        assert!(!bench.entry_completed(0, &model_names));
+
+        // Rows of another entry, or of a model that is not expected
+        // (e.g. a fallback), do not complete this entry either.
+        bench.results.push(result(0, "fallback", false));
+        bench.results.push(result(1, "second (#1)", false));
+        assert!(!bench.entry_completed(0, &model_names));
+
+        // A retry statistic is not an evaluated result.
+        bench.results.push(TestResult {
+            format_retries: Some(1),
+            parsed_retries: Some(0),
+            ..result(0, "second (#1)", false)
+        });
+        assert!(!bench.entry_completed(0, &model_names));
+
+        // An error row is an evaluation: the model ran and failed.
+        bench.results.push(result(0, "second (#1)", true));
+        assert!(bench.entry_completed(0, &model_names));
     }
 
     #[test]
