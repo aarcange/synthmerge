@@ -136,6 +136,9 @@ impl<'a> ConflictResolver<'a> {
     ) -> Result<(Vec<ResolvedConflict>, ResolverErrors)> {
         let config = &self.config;
         let endpoints = config.get_all_endpoints();
+        // The training example is a constant string: build it once per
+        // run instead of once per endpoint per conflict.
+        let training = Self::create_training();
         let mut resolved_conflicts = Vec::new();
         let mut resolver_errors = ResolverErrors {
             errors: HashMap::new(),
@@ -200,6 +203,9 @@ impl<'a> ConflictResolver<'a> {
                 "{}{}{}",
                 conflict.head_context, conflict.conflict_code, conflict.tail_context
             );
+            // Format the diff once per conflict instead of once per
+            // endpoint: it can be up to max_context_size bytes.
+            let git_diff = self.create_git_diff(conflict);
 
             // Try to resolve with all endpoints in parallel
             let mut futures = Vec::new();
@@ -223,7 +229,8 @@ impl<'a> ConflictResolver<'a> {
                     &prompt,
                     &patch,
                     &code,
-                    self.create_git_diff(conflict).as_deref(),
+                    git_diff.as_deref(),
+                    &training,
                 )?;
                 let endpoint = endpoint.clone();
                 let start_regex = self.start_regex.clone();
@@ -663,28 +670,26 @@ impl<'a> ConflictResolver<'a> {
     }
 
     /// Create a prompt for the AI to resolve the conflict
-    fn git_diff(git_diff: Option<String>) -> Option<String> {
-        git_diff.map(|s| {
-            let inner_diff_block = format!(
-                r#"{diff_start}
-{s}{diff_end}"#,
-                diff_start = Self::DIFF_START,
-                diff_end = Self::DIFF_END,
-            );
-            let diff_block = format!(
-                "{fence}\n{inner_diff_block}\n{fence}",
-                fence = Self::FENCE,
-                inner_diff_block = inner_diff_block,
-            );
-            format!(
-                r#"The PATCH originates from the DIFF between {diff_start}{diff_end}.
+    fn format_git_diff(diff: &str) -> String {
+        let inner_diff_block = format!(
+            r#"{diff_start}
+{diff}{diff_end}"#,
+            diff_start = Self::DIFF_START,
+            diff_end = Self::DIFF_END,
+        );
+        let diff_block = format!(
+            "{fence}\n{inner_diff_block}\n{fence}",
+            fence = Self::FENCE,
+            inner_diff_block = inner_diff_block,
+        );
+        format!(
+            r#"The PATCH originates from the DIFF between {diff_start}{diff_end}.
 
 {diff_block}"#,
-                diff_start = Self::DIFF_START,
-                diff_end = Self::DIFF_END,
-                diff_block = diff_block,
-            )
-        })
+            diff_start = Self::DIFF_START,
+            diff_end = Self::DIFF_END,
+            diff_block = diff_block,
+        )
     }
 
     fn code_snippets(conflict: &Conflict) -> Option<String> {
@@ -760,9 +765,8 @@ impl<'a> ConflictResolver<'a> {
         let mut has_diff = false;
         if let Some(diff) = &self.git_diff
             && diff.contains(&conflict.file_path)
-            && let Some(formatted_diff) = Self::git_diff(Some(diff.clone()))
         {
-            parts.push(formatted_diff);
+            parts.push(Self::format_git_diff(diff));
             has_diff = true;
         }
         if conflict.commit_type == CommitType::ConflictAndClean {
@@ -933,14 +937,14 @@ static inline struct feat *get_special_something(double option, struct device *d
         patch: &str,
         code: &str,
         git_diff: Option<&str>,
+        training: &str,
     ) -> Result<ApiRequest> {
-        let training = Self::create_training();
         let wrapped_patch = Self::wrap_patch(patch);
         let wrapped_code = Self::wrap_code(code);
         let content = context::ContextContent {
             prompt,
             git_diff,
-            training: &training,
+            training,
             patch: &wrapped_patch,
             code: &wrapped_code,
         };
@@ -1339,8 +1343,10 @@ mod tests {
             None,
             ConflictResolver::patched_code_markers(),
         );
-        let request =
-            ConflictResolver::endpoint_request(endpoint, "PROMPT", "PATCH", "CODE", None).unwrap();
+        let request = ConflictResolver::endpoint_request(
+            endpoint, "PROMPT", "PATCH", "CODE", None, "TRAINING",
+        )
+        .unwrap();
         ConflictResolver::query_with_retry(
             &client,
             &request,
@@ -1424,8 +1430,10 @@ mod tests {
     fn test_build_retry_request_stacks_the_answer() {
         let endpoint: EndpointConfig =
             serde_yaml::from_str("name: e\nurl: https://example.com\ntype: openai\n").unwrap();
-        let request =
-            ConflictResolver::endpoint_request(&endpoint, "PROMPT", "PATCH", "CODE", None).unwrap();
+        let request = ConflictResolver::endpoint_request(
+            &endpoint, "PROMPT", "PATCH", "CODE", None, "TRAINING",
+        )
+        .unwrap();
         let Some(RequestPayload::Messages(messages)) = request.payload(0, 0) else {
             panic!("expected chat messages");
         };
