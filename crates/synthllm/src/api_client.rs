@@ -846,95 +846,92 @@ impl ApiClient {
                                          "params" : {"patch" : request.patch,
                                                      "code" : request.code}});
 
-        let response_handler =
-            |response_text: &str, _: &mut Vec<String>, duration: f64| -> Result<ApiResponse> {
-                // Try to parse as JSON and extract content
-                let mut json_response: serde_json::Value = serde_json::from_str(response_text)
-                    .map_err(|e| {
-                        if response_text.contains("Usage limit exceeded") {
-                            anyhow::anyhow!(ApiRequestError::UsageLimitExceeded(None))
-                        } else {
-                            log::warn!("Failed to parse JSON response:\n{}", response_text);
-                            anyhow::anyhow!("Failed to parse JSON response: {}", e)
-                        }
-                    })?;
-                self.log_response_json(response_text, &mut json_response);
-
-                if json_response.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
-                    log::warn!(
-                        "Invalid patchpal jsonrpc version:\n{}",
-                        serde_json::to_string_pretty(&json_response).unwrap()
-                    );
-                    return Err(anyhow::anyhow!("Invalid patchpal jsonrpc version"));
-                }
-
-                // Check for RPC errors in the response
-                if let Some(error) = json_response.get("error") {
-                    let error_code = error.get("code").and_then(|v| v.as_i64());
-                    let error_message = error.get("message").and_then(|v| v.as_str());
-                    if error_message.is_some_and(|msg| msg.contains("out of memory")) {
-                        log::error!(
-                            "Patchpal RPC error: code={}, message={}",
-                            error_code.map_or("".to_string(), |c| c.to_string()),
-                            error_message.unwrap_or("unknown error")
-                        );
-                        return Err(anyhow::anyhow!(ApiRequestError::ExceedContextSize));
+        let response_handler = |response_text: &str,
+                                _: &mut Vec<String>,
+                                duration: f64|
+         -> Result<ApiResponse> {
+            // Try to parse as JSON and extract content
+            let mut json_response: serde_json::Value = serde_json::from_str(response_text)
+                .map_err(|e| {
+                    if response_text.contains("Usage limit exceeded") {
+                        anyhow::anyhow!(ApiRequestError::UsageLimitExceeded(None))
+                    } else {
+                        log::warn!("Failed to parse JSON response:\n{}", response_text);
+                        anyhow::anyhow!("Failed to parse JSON response: {}", e)
                     }
+                })?;
+            self.log_response_json(response_text, &mut json_response);
+
+            if json_response.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+                log::warn!(
+                    "Invalid patchpal jsonrpc version:\n{}",
+                    serde_json::to_string_pretty(&json_response).unwrap()
+                );
+                return Err(anyhow::anyhow!("Invalid patchpal jsonrpc version"));
+            }
+
+            // Check for RPC errors in the response
+            if let Some(error) = json_response.get("error") {
+                let error_code = error.get("code").and_then(|v| v.as_i64());
+                let error_message = error.get("message").and_then(|v| v.as_str());
+                if error_message.is_some_and(|msg| msg.contains("out of memory")) {
                     log::error!(
                         "Patchpal RPC error: code={}, message={}",
-                        error_code.map_or("-1".to_string(), |c| c.to_string()),
+                        error_code.map_or("".to_string(), |c| c.to_string()),
                         error_message.unwrap_or("unknown error")
                     );
-                    return Err(anyhow::anyhow!(
-                        "Patchpal RPC error: {}",
-                        error_message.unwrap_or("unknown error")
-                    ));
+                    return Err(anyhow::anyhow!(ApiRequestError::ExceedContextSize));
                 }
+                log::error!(
+                    "Patchpal RPC error: code={}, message={}",
+                    error_code.map_or("-1".to_string(), |c| c.to_string()),
+                    error_message.unwrap_or("unknown error")
+                );
+                return Err(anyhow::anyhow!(
+                    "Patchpal RPC error: {}",
+                    error_message.unwrap_or("unknown error")
+                ));
+            }
 
-                let n_beams = match &self.endpoint.config {
-                    EndpointTypeConfig::Patchpal { n_beams, .. } => *n_beams,
-                    _ => panic!("cannot happen"),
-                };
-                let responses: Vec<_> = json_response
-                    .get("result")
-                    .and_then(|v| v.as_array())
-                    .context("Failed to extract content from patchpal response")?
-                    .iter()
-                    .take(n_beams as usize)
-                    .map(|v| {
-                        (
-                            v.get(0)
-                                .and_then(|v| v.as_str())
-                                .context("Failed to extract patched code from patchpal response"),
-                            v.get(1)
-                                .and_then(|v| v.as_f64())
-                                .context("Failed to extract logprobs from patchpal response"),
-                        )
-                    })
-                    .map(|s| -> Result<ApiResponseEntry> {
-                        Ok(ApiResponseEntry {
-                            response: format!(
-                                "{}\n{}{}",
-                                self.endpoint_markers_start(),
-                                s.0?,
-                                self.endpoint_markers_end()
-                            ),
-                            logprob: s.1.ok(),
-                            input_tokens: None,
-                            output_tokens: None,
-                            duration,
-                        })
-                    })
-                    .collect();
-                if responses.iter().any(Result::is_err) {
-                    log::warn!(
-                        "Failed to extract content from patchpal response:\n{}",
-                        serde_json::to_string_pretty(&json_response).unwrap()
-                    );
-                }
-
-                Ok(vec![responses])
+            let n_beams = match &self.endpoint.config {
+                EndpointTypeConfig::Patchpal { n_beams, .. } => *n_beams,
+                _ => panic!("cannot happen"),
             };
+            let responses: Vec<_> = json_response
+                .get("result")
+                .and_then(|v| v.as_array())
+                .context("Failed to extract content from patchpal response")?
+                .iter()
+                .take(n_beams as usize)
+                .map(|v| {
+                    (
+                        v.get(0)
+                            .and_then(|v| v.as_str())
+                            .context("Failed to extract patched code from patchpal response"),
+                        v.get(1)
+                            .and_then(|v| v.as_f64())
+                            .context("Failed to extract logprobs from patchpal response"),
+                    )
+                })
+                .map(|s| -> Result<ApiResponseEntry> {
+                    Ok(ApiResponseEntry {
+                        response: format!("{}\n{}{}", self.markers.start, s.0?, self.markers.end),
+                        logprob: s.1.ok(),
+                        input_tokens: None,
+                        output_tokens: None,
+                        duration,
+                    })
+                })
+                .collect();
+            if responses.iter().any(Result::is_err) {
+                log::warn!(
+                    "Failed to extract content from patchpal response:\n{}",
+                    serde_json::to_string_pretty(&json_response).unwrap()
+                );
+            }
+
+            Ok(vec![responses])
+        };
 
         self.retry_request(&self.endpoint.url, &payload, response_handler)
             .await
@@ -1145,14 +1142,6 @@ impl ApiClient {
                 || c.downcast_ref::<std::io::Error>()
                     .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
         })
-    }
-
-    fn endpoint_markers_start(&self) -> &str {
-        &self.markers.start
-    }
-
-    fn endpoint_markers_end(&self) -> &str {
-        &self.markers.end
     }
 }
 
