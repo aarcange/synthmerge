@@ -760,7 +760,7 @@ FINALLY answer with the final PATCHED CODE between {patched_code_start}{patched_
         let patch_block = format!(
             r#"{patch_start}
 @@ -1,7 +1,7 @@
- /* patch example */
+ /* upstream patch */
  extern const struct feature default_feat;
  
 -static inline const struct feature *get_extra_something(struct object *obj)
@@ -775,7 +775,7 @@ FINALLY answer with the final PATCHED CODE between {patched_code_start}{patched_
 
         let code_block = format!(
             r#"{code_start}
-/* code example */
+/* downstream code */
 extern struct feat feat;
 
 static inline struct feat *get_extra_something(double option, struct device *obj, int param)
@@ -789,7 +789,7 @@ static inline struct feat *get_extra_something(double option, struct device *obj
 
         let patched_code_block = format!(
             r#"{patched_code_start}
-/* code example */
+/* downstream code */
 extern struct feat feat;
 
 static inline struct feat *get_special_something(double option, struct device *dev, int param)
