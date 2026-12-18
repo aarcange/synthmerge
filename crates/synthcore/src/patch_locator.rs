@@ -1749,7 +1749,7 @@ mod tests {
 
         // Verify lines_to_bytes for every line
         for (i, line) in lines.iter().enumerate() {
-            let byte_offset = _lines_to_bytes(&bytes, i);
+            let byte_offset = lines_to_bytes(&bytes, i);
             println!("{i} <- {byte_offset}");
             // The byte offset should be the sum of lengths of all
             // previous lines plus the newline
@@ -1770,7 +1770,7 @@ mod tests {
 
         // Test with a value beyond the end of the lines
         let beyond_lines = lines.len();
-        let offset_beyond_lines = _lines_to_bytes(&bytes, beyond_lines);
+        let offset_beyond_lines = lines_to_bytes(&bytes, beyond_lines);
         // Should return the last byte offset (end of bytes)
         assert_eq!(
             offset_beyond_lines,

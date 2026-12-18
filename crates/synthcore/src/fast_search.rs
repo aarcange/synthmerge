@@ -16,7 +16,7 @@ pub fn bytes_to_lines(bytes: &[u8], offset: usize) -> usize {
 }
 
 /// Convert a line number (0-based) to a byte offset
-pub fn _lines_to_bytes(bytes: &[u8], line: usize) -> usize {
+pub fn lines_to_bytes(bytes: &[u8], line: usize) -> usize {
     if line == 0 {
         return 0;
     }
