@@ -113,9 +113,9 @@ def get_data(model_list):
     return data
 
 
-# 2. Preprocessing: Sort by Accuracy then Accuracy Aligned then Accuracy Stripped descending
+# 2. Preprocessing: Sort by Accuracy Stripped then Accuracy Aligned then Accuracy descending
 data = get_data(models)
-data.sort(key=lambda x: (x[1], x[2], x[3]), reverse=True)
+data.sort(key=lambda x: (x[3], x[2], x[1]), reverse=True)
 
 # Extract lists for plotting
 models = [d[0] for d in data]
@@ -174,7 +174,7 @@ bars4 = ax.bar(
 # ax.set_xlabel("Model", fontsize=12, fontweight="bold")
 ax.set_ylabel("Percentage (%)", fontsize=12, fontweight="bold")
 ax.set_title(
-    'Model Performance: "Accuracy" vs. "Accuracy (Aligned)" vs "Accuracy (Stripped)"\nSorted by "Accuracy"',
+    'Model Performance: "Accuracy" vs. "Accuracy (Aligned)" vs "Accuracy (Stripped)"\nSorted by "Accuracy (Stripped)"',
     fontsize=14,
     fontweight="bold",
     pad=20,
