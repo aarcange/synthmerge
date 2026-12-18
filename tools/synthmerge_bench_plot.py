@@ -290,5 +290,12 @@ ax.legend(
 # Adjust layout to prevent label cutoff
 plt.tight_layout()
 
-# 5. Display
+# Write the plot to a jpeg named after the current date
+from datetime import datetime
+
+filename = f"synthmerge_bench-{datetime.now().strftime('%Y%m%d')}.jpg"
+plt.savefig(filename, format="jpeg")
+print(f"Plot written to {filename}")
+
+# Display
 plt.show()
