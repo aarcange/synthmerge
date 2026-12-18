@@ -81,6 +81,9 @@ pub struct ApiClient {
     /// Product token sent as User-Agent ("name/version"), before the
     /// optional user_agent_suffix.
     user_agent: String,
+    /// Whether `query` may fall back to the `fallbacks` endpoints of the
+    /// configuration. A runtime policy, see `with_fallbacks`.
+    fallbacks: bool,
 }
 
 impl ApiClient {
@@ -97,6 +100,7 @@ impl ApiClient {
             lmdb_cache,
             markers,
             user_agent: format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
+            fallbacks: true,
         }
     }
 
@@ -106,6 +110,29 @@ impl ApiClient {
     pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.user_agent = user_agent.into();
         self
+    }
+
+    /// Enable or disable the fallback endpoints at runtime.
+    ///
+    /// When disabled, `query` behaves as if the endpoint declared no
+    /// fallbacks: only the endpoint itself is queried, and its variants
+    /// are the only ones that can answer. This is a runtime policy and
+    /// not a configuration knob: the `fallbacks` list of the endpoint
+    /// configuration is left untouched, so the same configuration can
+    /// be used with and without fallbacks (e.g. a benchmark must
+    /// measure one model, never a fallback that answered in its place).
+    pub fn with_fallbacks(mut self, fallbacks: bool) -> Self {
+        self.fallbacks = fallbacks;
+        self
+    }
+
+    /// The fallbacks to try, empty when they are disabled at runtime.
+    fn fallbacks(&self) -> &[EndpointConfig] {
+        if self.fallbacks {
+            &self.endpoint.fallbacks
+        } else {
+            &[]
+        }
     }
 
     pub fn create_client(endpoint: &EndpointConfig) -> Result<reqwest::Client> {
@@ -152,19 +179,18 @@ impl ApiClient {
     /// Query the AI endpoint with the given prompt
     pub async fn query(&self, api_request: &ApiRequest) -> Result<(ApiResponse, Option<usize>)> {
         let result = self.query_endpoint(api_request).await;
+        let fallbacks = self.fallbacks();
 
         let mut last_error = match result {
             Ok(response) => {
-                if self.endpoint.fallbacks.is_empty()
-                    || !response.iter().flatten().all(Result::is_err)
-                {
+                if fallbacks.is_empty() || !response.iter().flatten().all(Result::is_err) {
                     return Ok((response, None));
                 };
                 anyhow::anyhow!("All variants failed, trying fallbacks")
             }
             Err(e) => e,
         };
-        for (fallback_index, fallback) in self.endpoint.fallbacks.iter().enumerate() {
+        for (fallback_index, fallback) in fallbacks.iter().enumerate() {
             let client = ApiClient::new(
                 fallback.clone(),
                 self.lmdb_cache.clone(),

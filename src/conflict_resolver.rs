@@ -27,6 +27,9 @@ pub struct ConflictResolver<'a> {
     end_regex: Regex,
     reject_no_change: bool,
     lmdb_cache: Option<Arc<LmdbCacheImpl>>,
+    /// Whether the endpoints may fall back to their `fallbacks` list,
+    /// see `ApiClient::with_fallbacks`.
+    fallbacks: bool,
 }
 
 impl<'a> ConflictResolver<'a> {
@@ -75,7 +78,21 @@ impl<'a> ConflictResolver<'a> {
             end_regex: Regex::new(Self::REGEXP_PATCHED_CODE_END).unwrap(),
             reject_no_change,
             lmdb_cache,
+            fallbacks: true,
         }
+    }
+
+    /// Enable or disable the fallback endpoints at runtime, see
+    /// `ApiClient::with_fallbacks`. The benchmark disables them so that
+    /// every result is attributed to the model that actually produced
+    /// it, even when the configuration declares fallbacks.
+    ///
+    /// The binary does not call it: the resolver is only built by
+    /// `main` (fallbacks enabled) and by the benchmark (disabled).
+    #[allow(dead_code)]
+    pub(crate) fn with_fallbacks(mut self, fallbacks: bool) -> Self {
+        self.fallbacks = fallbacks;
+        self
     }
 
     /// Resolve all conflicts using AI
@@ -165,7 +182,8 @@ impl<'a> ConflictResolver<'a> {
                     env!("CARGO_PKG_NAME"),
                     "/",
                     env!("CARGO_PKG_VERSION")
-                ));
+                ))
+                .with_fallbacks(self.fallbacks);
                 let message = self.create_message(&patch, &code);
                 let git_diff = self.create_git_diff(conflict);
                 let training = Self::create_training();

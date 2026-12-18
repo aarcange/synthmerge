@@ -605,7 +605,11 @@ impl Bench {
                 args.get_cache_path(),
                 args.cache_overwrite,
                 false,
-            );
+            )
+            // A benchmark measures one model: never let a fallback
+            // answer in its place, even if the configuration declares
+            // fallbacks.
+            .with_fallbacks(false);
 
             let conflicts = BTreeMap::from([(conflict.file_path.clone(), vec![conflict])]);
 

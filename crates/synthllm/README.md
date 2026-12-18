@@ -26,7 +26,10 @@ consumer crate.
 - **Automatic fallback chains.** If all variants of an endpoint fail, the
   next fallback is tried. The index of the fallback that produced the
   result is reported back to the caller, so downstream logic can name the
-  actual model that answered.
+  actual model that answered. `ApiClient::with_fallbacks(false)` disables
+  the chain at runtime, without touching the configuration: the endpoint
+  is then queried alone, exactly as if it declared no fallbacks (useful for
+  benchmarks).
 - **Variants and beams.** An endpoint can run several variants, and
   Patchpal endpoints can return several beams at once. On OpenAI-compatible
   endpoints, `n_probs: 2` adds the client-side perplexity beams (see
