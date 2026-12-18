@@ -405,7 +405,7 @@ The following statistics were generated using the `synthmerge_bench` tool on a C
 
 This measurement used only new test data never exposed to the model during the fine tuning process.
 
-![Benchmark Results](https://gitlab.com/aarcange/synthmerge-assets/-/raw/main/synthmerge_bench-20261212.jpg)
+![Benchmark Results](https://gitlab.com/aarcange/synthmerge-assets/-/raw/main/synthmerge_bench-20261218.jpg)
 
 ### The Numbers
 
@@ -468,6 +468,15 @@ Model: Claude Opus 5.5 (adaptive) {0.3.16} # thinking adaptive
   Average output tokens: 397.98
   Average duration: 4.93 s
 
+Model: Inkling-2-Small (max, temp 0) {0.4.6}
+  Accuracy: 70.77% (799/1129)
+  Accuracy (aligned): 74.49% (841/1129)
+  Accuracy (stripped): 78.12% (882/1129)
+  Error Rate: 0.00% (0/1129)
+  Format retries: 10/10 parsed
+  Average input tokens: 5563.63
+  Average output tokens: 4940.26
+
 Model: AI Consensus: Gemini 3.1 Pro (low) + Claude Opus 4.6 (adaptive) + Gemini 3.5 Flash (none)
   Accuracy: 70.77% (799/1129)
   Accuracy (aligned): 74.40% (840/1129)
@@ -499,6 +508,15 @@ Model: DeepSeek-V4.1-Flash-1017 (max, temp 0) {0.4.1}
   Average input tokens: 4684.60
   Average output tokens: 4220.18
   Average duration: 56.28 s
+
+Model: Ergo {0.4.6}
+  Accuracy: 70.15% (792/1129)
+  Accuracy (aligned): 74.31% (839/1129)
+  Accuracy (stripped): 77.77% (878/1129)
+  Error Rate: 0.09% (1/1129)
+  Format retries: 20/20 parsed
+  Average input tokens: 5365.35
+  Average output tokens: 2074.55
 
 Model: gpt-5.6-sol (xhigh) {0.3.16}
   Accuracy: 70.06% (791/1129)

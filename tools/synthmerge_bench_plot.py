@@ -11,8 +11,10 @@ import os
 # 1. Data Definition
 # Format: List of model names
 models = [
+    "Inkling-2-Small (max, temp 0) {0.4.6}",
     "DeepSeek-V4.1-Flash-1017 (high, temp 0) {0.4.1}",
     "DeepSeek-V4.1-Flash-1017 (max, temp 0) {0.4.1}",
+    "Ergo {0.4.6}",
     "Gemini 4 Carbon (medium) {0.4.1}",
     "Gemini 3.8 Flash (medium) {0.3.16}",
     "Gemini 3.7 Flash (medium)",
@@ -219,7 +221,15 @@ open_source_arrow_length = 20
 
 def is_open_source(model_name):
     """Check if the model is an open source model."""
-    open_source_keywords = ["qwen", "deepseek", "glm", "devstral", "muse-spark-open"]
+    open_source_keywords = [
+        "qwen",
+        "deepseek",
+        "glm",
+        "devstral",
+        "muse-spark-open",
+        "ergo",
+        "inkling",
+    ]
     lower_name = model_name.lower()
     return any(keyword in lower_name for keyword in open_source_keywords)
 
