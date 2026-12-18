@@ -1417,6 +1417,507 @@ mod tests {
         assert!(ApiRequest::new(primary).payload(5, 0).is_some());
     }
 
+    fn test_markers() -> PatchedCodeMarkers {
+        PatchedCodeMarkers::new("<|start|>", "<|/start|>")
+    }
+
+    /// Bind a listener on an ephemeral port of 127.0.0.1 and return
+    /// the listener with the port it got.
+    ///
+    /// A hardcoded port would make the test suite flaky: a port can be
+    /// taken by another process or by a previous run of the tests.
+    fn bind() -> (std::net::TcpListener, u16) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    struct TestServer {
+        requests: Arc<std::sync::Mutex<Vec<Value>>>,
+        stop: std::sync::mpsc::Sender<()>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            let _ = self.stop.send(());
+            self.thread.take().unwrap().join().unwrap();
+        }
+    }
+
+    /// Serve, on the bound listener, a reply echoing the conversation
+    /// it received, so that a test can tell what every request carried.
+    ///
+    /// With `answer` set to "perplexity", the reply carries the
+    /// logprobs the client-side perplexity search needs, and the
+    /// prefill re-query answers with the end marker only.
+    ///
+    /// A plain std thread is used on purpose: the tokio runtime of the
+    /// test could otherwise block on the same thread the fake server
+    /// is scheduled on. The URL is 127.0.0.1, so that a proxy, if
+    /// configured in the environment, cannot intercept the request.
+    fn serve(
+        listener: std::net::TcpListener,
+        mode: &'static str,
+        answer: &'static str,
+    ) -> TestServer {
+        listener.set_nonblocking(true).unwrap();
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = requests.clone();
+        let thread = std::thread::spawn(move || {
+            while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        use std::io::{Read, Write};
+                        socket.set_nonblocking(false).unwrap();
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        socket
+                            .set_write_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut data = Vec::new();
+                        let mut buf = [0u8; 8192];
+                        let header_end = loop {
+                            let n = socket.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                break 0;
+                            }
+                            data.extend_from_slice(&buf[..n]);
+                            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let headers = String::from_utf8_lossy(&data[..header_end]).to_lowercase();
+                        let content_length: usize = headers
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map(|l| l.trim().parse().unwrap())
+                            .unwrap_or(0);
+                        while data.len() < header_end + content_length {
+                            let n = socket.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            data.extend_from_slice(&buf[..n]);
+                        }
+                        let body = String::from_utf8_lossy(&data[header_end..]).to_string();
+                        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        received.lock().unwrap().push(json.clone());
+                        let fields = if mode == "openai" {
+                            json["messages"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|m| {
+                                    format!(
+                                        "{}={}",
+                                        m["role"].as_str().unwrap(),
+                                        m["content"].as_str().unwrap()
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        } else if mode == "patchpal" {
+                            Vec::new()
+                        } else {
+                            let mut fields =
+                                vec![format!("system={}", json["system"].as_str().unwrap())];
+                            for m in json["messages"].as_array().unwrap() {
+                                fields.push(format!(
+                                    "{}={}",
+                                    m["role"].as_str().unwrap(),
+                                    m["content"][0]["text"].as_str().unwrap()
+                                ));
+                            }
+                            fields
+                        };
+                        let echo = fields.join("|");
+                        let response = match mode {
+                            "patchpal" => serde_json::json!({
+                                "jsonrpc": "2.0", "result": [["inserted\n", -0.1]]
+                            })
+                            .to_string(),
+                            "openai" if answer == "perplexity" => {
+                                if json.get("n_probs").is_some() {
+                                    serde_json::json!({
+                                        "choices": [{
+                                            "message": {"role": "assistant", "content": "<|start|>\na<|/start|>"},
+                                            "finish_reason": "stop",
+                                            "logprobs": {"content": [
+                                                {"token": "<|start|>\n", "logprob": 0.0},
+                                                {"token": "a", "logprob": -0.1, "top_logprobs": [
+                                                    {"token": "a", "logprob": -0.1},
+                                                    {"token": "b", "logprob": -0.2}
+                                                ]},
+                                                {"token": "<|/start|>", "logprob": 0.0}
+                                            ]}
+                                        }]
+                                    }).to_string()
+                                } else {
+                                    serde_json::json!({"choices": [{
+                                        "message": {"role": "assistant", "content": "<|/start|>"},
+                                        "finish_reason": "stop"
+                                    }]})
+                                    .to_string()
+                                }
+                            }
+                            "openai" => format!(
+                                r#"{{"choices":[{{"index":0,"message":{{"role":"assistant","content":{}}},"finish_reason":"stop"}}]}}"#,
+                                serde_json::to_string(&echo).unwrap()
+                            ),
+                            _ => format!(
+                                r#"{{"type":"message","role":"assistant","content":[{{"type":"text","text":{}}}],"stop_reason":"end_turn"}}"#,
+                                serde_json::to_string(&echo).unwrap()
+                            ),
+                        };
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            response.len(),
+                            response
+                        );
+                        let _ = socket.write_all(reply.as_bytes());
+                        let _ = socket.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5))
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        TestServer {
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn variant_messages() -> Vec<Message> {
+        vec![
+            Message::new(MessageRole::System, "SYS"),
+            Message::new(MessageRole::User, "USR"),
+        ]
+    }
+
+    async fn check_query_variant(mode: &'static str) {
+        let (listener, port) = bind();
+        let server = serve(listener, mode, "");
+        let yaml = format!(
+            "name: {mode}
+url: http://127.0.0.1:{port}/v1
+type: {mode}
+variants:
+  - name: first
+    json:
+      model: first
+  - name: selected
+    json:
+      model: selected
+  - name: last
+    json:
+      model: last
+fallbacks:
+  - name: fallback
+    type: {mode}
+    url: http://127.0.0.1:{port}/fallback
+"
+        );
+        let endpoint: EndpointConfig = serde_yaml::from_str(&yaml).unwrap();
+        let mut client = ApiClient::new(endpoint, None, test_markers());
+        client.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let payload = RequestPayload::Messages(variant_messages());
+        let response = client.query_variant(&payload, 0, 1).await.unwrap();
+        assert_eq!(response.variant, 1);
+        assert_eq!(response.entries.len(), 1);
+        assert_eq!(
+            response.entries[0].as_ref().unwrap().response,
+            "system=SYS|user=USR"
+        );
+        // An index beyond the configured variants is rejected without
+        // sending a request.
+        assert!(client.query_variant(&payload, 0, 3).await.is_err());
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "only the selected variant is queried");
+        assert_eq!(requests[0]["model"], "selected");
+    }
+
+    #[tokio::test]
+    async fn test_query_variant_openai_exact_selection_and_index() {
+        check_query_variant("openai").await;
+    }
+
+    #[tokio::test]
+    async fn test_query_variant_anthropic_exact_selection_and_index() {
+        check_query_variant("anthropic").await;
+    }
+
+    #[tokio::test]
+    async fn test_query_variant_does_not_try_fallbacks() {
+        // The fallbacks are the caller's business: a single variant
+        // query must not walk the chain by itself.
+        let (listener, port) = bind();
+        let server = serve(listener, "openai", "");
+        let endpoint: EndpointConfig = serde_yaml::from_str(&format!(
+            "name: primary
+url: http://127.0.0.1:{port}/v1
+type: openai
+fallbacks:
+  - name: fallback
+    url: http://127.0.0.1:{port}/v1
+    type: openai
+"
+        ))
+        .unwrap();
+        let mut client = ApiClient::new(endpoint, None, test_markers());
+        client.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let payload = RequestPayload::Messages(variant_messages());
+        assert!(client.query_variant(&payload, 0, 0).await.unwrap().entries[0].is_ok());
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    /// An endpoint whose fallback declares two variants with distinct
+    /// `model` parameters, so that a request tells which one answered.
+    fn fallback_with_variants(port: u16) -> EndpointConfig {
+        serde_yaml::from_str(&format!(
+            "name: primary
+url: http://127.0.0.1:{port}/v1
+type: openai
+variants:
+  - name: main
+    json:
+      model: main
+fallbacks:
+  - name: fallback
+    url: http://127.0.0.1:{port}/fallback
+    type: openai
+    variants:
+      - name: first
+        json:
+          model: fallback-first
+      - name: second
+        json:
+          model: fallback-second
+"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_query_variant_of_a_fallback() {
+        // A variant of a fallback is addressable like a variant of the
+        // endpoint: the chain index selects the endpoint, the variant
+        // index selects its own variant and parameters.
+        let (listener, port) = bind();
+        let server = serve(listener, "openai", "");
+        let endpoint = fallback_with_variants(port);
+        let mut client = ApiClient::new(endpoint, None, test_markers());
+        client.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let payload = RequestPayload::Messages(variant_messages());
+        let response = client.query_variant(&payload, 1, 1).await.unwrap();
+        assert_eq!(response.variant, 1);
+        assert_eq!(
+            response.entries[0].as_ref().unwrap().response,
+            "system=SYS|user=USR"
+        );
+        {
+            let requests = server.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1, "only the selected variant is queried");
+            assert_eq!(requests[0]["model"], "fallback-second");
+        }
+
+        // The variant index is checked against the fallback's own
+        // variants, and the endpoint index against the chain.
+        assert!(client.query_variant(&payload, 1, 2).await.is_err());
+        assert!(client.query_variant(&payload, 2, 0).await.is_err());
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_query_variant_of_a_disabled_fallback_is_rejected() {
+        // With the fallbacks disabled at runtime the chain has a single
+        // endpoint: a fallback variant cannot be queried, and no request
+        // is sent.
+        let (listener, port) = bind();
+        let server = serve(listener, "openai", "");
+        let endpoint = fallback_with_variants(port);
+        let mut client = ApiClient::new(endpoint, None, test_markers()).with_fallbacks(false);
+        client.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let payload = RequestPayload::Messages(variant_messages());
+        assert!(client.query_variant(&payload, 1, 0).await.is_err());
+        assert!(server.requests.lock().unwrap().is_empty());
+        // The endpoint itself is still reachable.
+        assert!(client.query_variant(&payload, 0, 0).await.unwrap().entries[0].is_ok());
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_query_variant_openai_preserves_perplexity_beams() {
+        // The beams derived from the first answer are returned after it,
+        // and the re-query prefills the alternative as an assistant
+        // turn without repeating `n_probs`.
+        let (listener, port) = bind();
+        let server = serve(listener, "openai", "perplexity");
+        let yaml = format!(
+            "name: openai
+url: http://127.0.0.1:{port}/v1
+type: openai
+variants:
+  - name: first
+  - name: selected
+    json:
+      model: selected
+      n_probs: 2
+"
+        );
+        let endpoint: EndpointConfig = serde_yaml::from_str(&yaml).unwrap();
+        let mut client = ApiClient::new(endpoint, None, test_markers());
+        client.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let payload = RequestPayload::Messages(variant_messages());
+        let response = client.query_variant(&payload, 0, 1).await.unwrap();
+        assert_eq!(response.variant, 1);
+        assert_eq!(response.entries.len(), 2);
+        assert_eq!(
+            response.entries[0].as_ref().unwrap().response,
+            "<|start|>\na<|/start|>"
+        );
+        assert_eq!(
+            response.entries[1].as_ref().unwrap().response,
+            "<|start|>\nb<|/start|>"
+        );
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            assert_eq!(request["model"], "selected");
+            assert_eq!(request["messages"][1]["content"], "USR");
+        }
+        assert_eq!(requests[0]["n_probs"], 2);
+        assert!(requests[1].get("n_probs").is_none());
+        assert_eq!(
+            requests[1]["messages"][2],
+            serde_json::json!({
+                "role": "assistant", "content": "<|start|>\nb"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_patchpal_invalid_payload_is_rejected_without_http() {
+        let (listener, port) = bind();
+        let server = serve(listener, "patchpal", "");
+        let endpoint: EndpointConfig = serde_yaml::from_str(&format!(
+            "name: patchpal
+url: http://127.0.0.1:{port}/v1
+type: patchpal
+retries: 1
+"
+        ))
+        .unwrap();
+        let mut client = ApiClient::new(endpoint, None, test_markers());
+        client.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (payload, expected) in [
+            (
+                RequestPayload::Messages(variant_messages()),
+                "Patchpal requires a typed patch/code payload",
+            ),
+            (
+                RequestPayload::Patchpal {
+                    patch: String::new(),
+                    code: String::new(),
+                },
+                "Patchpal request requires a nonempty patch",
+            ),
+        ] {
+            assert_eq!(
+                client
+                    .query_variant(&payload, 0, 0)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+        assert!(server.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_patchpal_preserves_raw_patch_and_code_on_the_wire() {
+        let (listener, port) = bind();
+        let server = serve(listener, "patchpal", "");
+        let endpoint: EndpointConfig = serde_yaml::from_str(&format!(
+            "name: patchpal
+url: http://127.0.0.1:{port}/v1
+type: patchpal
+retries: 1
+"
+        ))
+        .unwrap();
+        let mut client = ApiClient::new(endpoint, None, test_markers());
+        client.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cases = [
+            ("@@ -0,0 +1 @@\n+inserted\n", ""),
+            ("unterminated patch", "terminated code\n"),
+            ("terminated patch\n", "unterminated code"),
+            ("unterminated patch", "unterminated code"),
+            ("patch\n\n", "code\n\n"),
+            (
+                "<|patch|>\n<|/patch|>\n<|code|>\n<|/code|>\nmore patch",
+                "<|patch|>\n<|/patch|>\n<|code|>\n<|/code|>\nmore code",
+            ),
+            ("+\"<|/patch|>\"\r\n+é\t\0", "\"<|/code|>\"\r\n代码\t\0"),
+        ];
+        for (patch, code) in cases {
+            let payload = RequestPayload::Patchpal {
+                patch: patch.to_owned(),
+                code: code.to_owned(),
+            };
+            let response = client.query_variant(&payload, 0, 0).await.unwrap();
+            assert!(response.entries[0].is_ok());
+        }
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), cases.len());
+        for (request, (patch, code)) in requests.iter().zip(cases) {
+            assert_eq!(
+                request["params"]["patch"].as_str().unwrap().as_bytes(),
+                patch.as_bytes()
+            );
+            assert_eq!(
+                request["params"]["code"].as_str().unwrap().as_bytes(),
+                code.as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chat_rejects_patchpal_payload_without_http() {
+        for mode in ["openai", "anthropic"] {
+            let (listener, port) = bind();
+            let server = serve(listener, mode, "");
+            let endpoint: EndpointConfig = serde_yaml::from_str(&format!(
+                "name: chat
+url: http://127.0.0.1:{port}/v1
+type: {mode}
+retries: 1
+"
+            ))
+            .unwrap();
+            let client = ApiClient::new(endpoint, None, test_markers());
+            let payload = RequestPayload::Patchpal {
+                patch: "patch".into(),
+                code: "".into(),
+            };
+            assert_eq!(
+                client
+                    .query_variant(&payload, 0, 0)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "Chat endpoint requires messages"
+            );
+            assert!(server.requests.lock().unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn test_is_streaming() {
         let payload = serde_json::json!({ "stream": true });
