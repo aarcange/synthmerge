@@ -299,16 +299,16 @@ endpoints:
         api_key_file: "~/.keys/gemini.api_key"
         json:
           model: "gemini-3.7-flash"
-      - name: "fallback OpenAI gpt-6-aura"
+      - name: "fallback OpenAI gpt-6.2-sol"
         url: "https://api.openai.com/v1/chat/completions"
         type: "openai"
         primary: true
         api_key_file: "~/.keys/openai.api_key"
         json:
-          model: "gpt-6-aura"
+          model: "gpt-6.2-sol"
 ```
 
-In this example, if all variants of "Gemini 3.8 Flash" fail (e.g., due to a content filter or service outage), synthmerge will try "fallback Gemini 3.7 Flash" first. If that also fails, it will try "fallback OpenAI gpt-6-aura".
+In this example, if all variants of "Gemini 3.8 Flash" fail (e.g., due to a content filter or service outage), synthmerge will try "fallback Gemini 3.7 Flash" first. If that also fails, it will try "fallback OpenAI gpt-6.2-sol".
 
 ## 🌊 SSE Streaming
 
