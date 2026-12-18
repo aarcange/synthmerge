@@ -669,27 +669,22 @@ impl<'a> ConflictResolver<'a> {
         }
     }
 
-    /// Create a prompt for the AI to resolve the conflict
-    fn format_git_diff(diff: &str) -> String {
-        let inner_diff_block = format!(
-            r#"{diff_start}
-{diff}{diff_end}"#,
-            diff_start = Self::DIFF_START,
-            diff_end = Self::DIFF_END,
-        );
-        let diff_block = format!(
-            "{fence}\n{inner_diff_block}\n{fence}",
-            fence = Self::FENCE,
-            inner_diff_block = inner_diff_block,
-        );
+    /// Wrap `body` in a markdown fence with the given markers on their
+    /// own lines: the start marker alone on its line, the body right
+    /// after it (it must end with a newline) and the end marker right
+    /// after the body.
+    fn fenced_block(start: &str, end: &str, body: &str) -> String {
         format!(
-            r#"The PATCH originates from the DIFF between {diff_start}{diff_end}.
-
-{diff_block}"#,
-            diff_start = Self::DIFF_START,
-            diff_end = Self::DIFF_END,
-            diff_block = diff_block,
+            "{fence}\n{start}\n{body}{end}\n{fence}",
+            fence = Self::FENCE
         )
+    }
+
+    /// Build the DIFF section of the prompt: an intro line naming the
+    /// markers, followed by the fenced diff block.
+    fn diff_section(intro: String, diff: &str) -> String {
+        let diff_block = Self::fenced_block(Self::DIFF_START, Self::DIFF_END, diff);
+        format!("{intro}\n\n{diff_block}")
     }
 
     fn code_snippets(conflict: &Conflict) -> Option<String> {
@@ -714,17 +709,10 @@ impl<'a> ConflictResolver<'a> {
         }
         let snippets_with_wrappers = snippets_with_wrappers.join("\n");
 
-        let inner_code_snippets_block = format!(
-            r#"{code_snippets_start}
-{snippets_with_wrappers}
-{code_snippets_end}"#,
-            code_snippets_start = Self::CODE_SNIPPETS_START,
-            code_snippets_end = Self::CODE_SNIPPETS_END,
-        );
-        let code_snippets_block = format!(
-            "{fence}\n{inner_code_snippets_block}\n{fence}",
-            fence = Self::FENCE,
-            inner_code_snippets_block = inner_code_snippets_block,
+        let code_snippets_block = Self::fenced_block(
+            Self::CODE_SNIPPETS_START,
+            Self::CODE_SNIPPETS_END,
+            &format!("{snippets_with_wrappers}\n"),
         );
 
         Some(format!(
@@ -738,41 +726,31 @@ impl<'a> ConflictResolver<'a> {
         ))
     }
 
-    fn raw_patch(raw_patch: &str, file_path: &str) -> String {
-        let inner_diff_block = format!(
-            r#"{diff_start}
-{raw_patch}{diff_end}"#,
-            diff_start = Self::DIFF_START,
-            diff_end = Self::DIFF_END,
-        );
-        let diff_block = format!(
-            "{fence}\n{inner_diff_block}\n{fence}",
-            fence = Self::FENCE,
-            inner_diff_block = inner_diff_block,
-        );
-        format!(
-            r#"The DIFF for {file_path} is between {diff_start}{diff_end}.
-
-{diff_block}"#,
-            diff_start = Self::DIFF_START,
-            diff_end = Self::DIFF_END,
-            diff_block = diff_block,
-        )
-    }
-
     fn create_git_diff(&self, conflict: &Conflict) -> Option<String> {
         let mut parts = Vec::new();
         let mut has_diff = false;
         if let Some(diff) = &self.git_diff
             && diff.contains(&conflict.file_path)
         {
-            parts.push(Self::format_git_diff(diff));
+            parts.push(Self::diff_section(
+                format!(
+                    "The PATCH originates from the DIFF between {}{}.",
+                    Self::DIFF_START,
+                    Self::DIFF_END
+                ),
+                diff,
+            ));
             has_diff = true;
         }
         if conflict.commit_type == CommitType::ConflictAndClean {
-            parts.push(Self::raw_patch(
+            parts.push(Self::diff_section(
+                format!(
+                    "The DIFF for {} is between {}{}.",
+                    conflict.file_path,
+                    Self::DIFF_START,
+                    Self::DIFF_END
+                ),
                 conflict.conflict_raw_patch.as_ref().unwrap(),
-                &conflict.file_path,
             ));
             has_diff = true;
         }
@@ -837,55 +815,45 @@ FINALLY answer with the final PATCHED CODE between {patched_code_start}{patched_
     }
 
     fn create_training() -> String {
-        let patch_block = format!(
-            r#"{patch_start}
-@@ -1,7 +1,7 @@
+        let patch_block = Self::fenced_block(
+            Self::PATCH_START,
+            Self::PATCH_END,
+            r#"@@ -1,7 +1,7 @@
  /* upstream patch */
  extern const struct feature default_feat;
  
 -static inline const struct feature *get_extra_something(struct object *obj)
 +static inline const struct feature *get_special_something(struct device *dev)
- {{
+ {
  	return &default_feat;
- }}
-{patch_end}"#,
-            patch_start = Self::PATCH_START,
-            patch_end = Self::PATCH_END,
+ }
+"#,
         );
 
-        let code_block = format!(
-            r#"{code_start}
-/* downstream code */
+        let code_block = Self::fenced_block(
+            Self::CODE_START,
+            Self::CODE_END,
+            r#"/* downstream code */
 extern struct feat feat;
 
 static inline struct feat *get_extra_something(double option, struct device *obj, int param)
- {{	
+ {	
 	return &feat;
-}}
-{code_end}"#,
-            code_start = Self::CODE_START,
-            code_end = Self::CODE_END,
+}
+"#,
         );
 
-        let patched_code_block = format!(
-            r#"{patched_code_start}
-/* downstream code */
+        let patched_code_block = Self::fenced_block(
+            Self::PATCHED_CODE_START,
+            Self::PATCHED_CODE_END,
+            r#"/* downstream code */
 extern struct feat feat;
 
 static inline struct feat *get_special_something(double option, struct device *dev, int param)
- {{	
+ {	
 	return &feat;
-}}
-{patched_code_end}"#,
-            patched_code_start = Self::PATCHED_CODE_START,
-            patched_code_end = Self::PATCHED_CODE_END,
-        );
-
-        let patch_block = format!("{fence}\n{patch_block}\n{fence}", fence = Self::FENCE);
-        let code_block = format!("{fence}\n{code_block}\n{fence}", fence = Self::FENCE);
-        let patched_code_block = format!(
-            "{fence}\n{patched_code_block}\n{fence}",
-            fence = Self::FENCE,
+}
+"#,
         );
 
         format!(
@@ -901,23 +869,11 @@ static inline struct feat *get_special_something(double option, struct device *d
     }
 
     fn wrap_patch(patch: &str) -> String {
-        format!(
-            "{fence}\n{patch_start}\n{patch}{patch_end}\n{fence}",
-            fence = Self::FENCE,
-            patch_start = Self::PATCH_START,
-            patch_end = Self::PATCH_END,
-            patch = patch,
-        )
+        Self::fenced_block(Self::PATCH_START, Self::PATCH_END, patch)
     }
 
     fn wrap_code(code: &str) -> String {
-        format!(
-            "{fence}\n{code_start}\n{code}{code_end}\n{fence}",
-            fence = Self::FENCE,
-            code_start = Self::CODE_START,
-            code_end = Self::CODE_END,
-            code = code,
-        )
+        Self::fenced_block(Self::CODE_START, Self::CODE_END, code)
     }
 
     /// Build the request for `endpoint` and its fallbacks, composing one
