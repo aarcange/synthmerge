@@ -18,8 +18,8 @@ use synthllm::markers::PatchedCodeMarkers;
 use synthllm::prob;
 
 /// Format-retry counters of a single model: how many retries were
-/// issued because its answer did not parse, and how many of them
-/// produced a parseable answer.
+/// issued because its answer could not be used, and how many of them
+/// produced a usable answer.
 #[derive(Debug)]
 pub struct ModelAttempts {
     pub retries: usize,
@@ -28,13 +28,32 @@ pub struct ModelAttempts {
 
 /// The outcome of a query of an endpoint chain: the response of every
 /// variant, the fallback that answered (if any) and the variants that
-/// were retried because their answer did not parse.
+/// were retried because their answer could not be used.
 struct QueryOutcome {
     response: ApiResponse,
     fallback: Option<usize>,
     /// The index of every retried variant, with whether the retry
     /// produced a parseable answer.
     retried: Vec<(usize, bool)>,
+}
+
+/// Why a variant needs a format retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryReason {
+    /// No entry contains a PATCHED CODE block.
+    ParseFailure,
+    /// At least one entry contains a PATCHED CODE block, but every
+    /// parseable one looks like a patch rather than code.
+    PatchLike,
+}
+
+impl RetryReason {
+    fn description(self) -> &'static str {
+        match self {
+            RetryReason::ParseFailure => "parse failure",
+            RetryReason::PatchLike => "patch-like output",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -235,11 +254,13 @@ impl<'a> ConflictResolver<'a> {
                 let endpoint = endpoint.clone();
                 let start_regex = self.start_regex.clone();
                 let end_regex = self.end_regex.clone();
+                let conflict = conflict.clone();
                 let handle = tokio::spawn(async move {
                     let result = Self::query_with_retry(
                         &client,
                         &api_request,
                         &endpoint,
+                        &conflict,
                         &start_regex,
                         &end_regex,
                     )
@@ -975,18 +996,49 @@ static inline struct feat *get_special_something(double option, struct device *d
         }
     }
 
-    /// Whether a variant answered in the expected format, that is
-    /// whether at least one of its entries (the answer or one of its
-    /// beams) parses.
-    fn variant_answered(
+    /// Strip the head and tail context from a parsed PATCHED CODE
+    /// payload, mirroring what `process_results` does before validating
+    /// it, so the patch detection looks at the code alone.
+    fn strip_context<'s>(resolved: &'s str, conflict: &Conflict) -> &'s str {
+        let inner = resolved
+            .strip_prefix(conflict.head_context.as_str())
+            .unwrap_or(resolved);
+        inner
+            .strip_suffix(conflict.tail_context.as_str())
+            .unwrap_or(inner)
+    }
+
+    /// Whether a variant needs a format retry, and why.
+    ///
+    /// Returns `None` when at least one entry of the variant (the answer
+    /// or one of its beams) both parses and does not look like a patch.
+    fn variant_retry_reason(
         entries: &[Result<ApiResponseEntry>],
         start_regex: &Regex,
         end_regex: &Regex,
-    ) -> bool {
-        entries.iter().any(|entry| {
-            entry.as_ref().is_ok_and(|entry| {
-                Self::parse_response_with(&entry.response, start_regex, end_regex).is_ok()
-            })
+        conflict: &Conflict,
+    ) -> Option<RetryReason> {
+        let mut saw_parseable = false;
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let Ok(parsed) = Self::parse_response_with(&entry.response, start_regex, end_regex)
+            else {
+                continue;
+            };
+            saw_parseable = true;
+            if parsed.iter().any(|p| {
+                Self::validate_resolved_version_not_patch(
+                    Self::strip_context(p, conflict),
+                    conflict,
+                )
+            }) {
+                return None;
+            }
+        }
+        Some(if saw_parseable {
+            RetryReason::PatchLike
+        } else {
+            RetryReason::ParseFailure
         })
     }
 
@@ -1003,20 +1055,49 @@ static inline struct feat *get_special_something(double option, struct device *d
             .filter(|response| !response.trim().is_empty())
     }
 
-    /// Stack the answer of a variant that did not parse and a user
-    /// directive explaining the expected format on the very messages
-    /// the variant received, so the model continues its own answer.
-    fn build_retry_request(original_messages: &[Message], original_response: &str) -> Vec<Message> {
+    /// Stack the answer of a variant that did not produce usable code
+    /// and a user directive explaining what went wrong on the very
+    /// messages the variant received, so the model continues its own
+    /// answer.
+    fn build_retry_request(
+        original_messages: &[Message],
+        original_response: &str,
+        instruction: &str,
+    ) -> Vec<Message> {
         let mut messages = original_messages.to_vec();
         messages.push(Message::new(MessageRole::Assistant, original_response));
-        messages.push(Message::new(
-            MessageRole::User,
-            Self::create_retry_instruction(),
-        ));
+        messages.push(Message::new(MessageRole::User, instruction));
         messages
     }
 
     /// The user directive explaining a format failure.
+    fn create_retry_instruction() -> String {
+        Self::retry_instruction(
+            "The previous response did not contain the solution in the \
+             expected format: no valid PATCHED CODE block was found.",
+            None,
+        )
+    }
+
+    /// The user directive explaining that the PATCHED CODE block looks
+    /// like a patch instead of code.
+    fn create_patch_like_retry_instruction() -> String {
+        Self::retry_instruction(
+            "The previous response contained the solution in the expected \
+             format, but the PATCHED CODE block looks like a patch: it \
+             contains lines starting with '+' or '-'.",
+            Some(
+                "The PATCHED CODE must be the complete code with the patch \
+                 applied, not a diff or a patch: do not prefix added or removed \
+                 lines with '+' or '-' unless they are part of the original \
+                 code.",
+            ),
+        )
+    }
+
+    /// Build a retry directive from a reason-specific preamble, the
+    /// common instruction to emit the final PATCHED CODE block, an
+    /// optional reason-specific clarification and the common example.
     ///
     /// The example deliberately does not embed the original code: it is
     /// fenced and wrapped in the code markers, and showing it inside
@@ -1024,15 +1105,22 @@ static inline struct feat *get_special_something(double option, struct device *d
     /// code with the fences, which both the parser and the head/tail
     /// context checks reject. The markers of the example are flush left
     /// because the end marker is matched with a `^` anchored regex.
-    fn create_retry_instruction() -> String {
-        format!(
-            "The previous response did not contain the solution in the \
-             expected format: no valid PATCHED CODE block was found.\n\
+    fn retry_instruction(preamble: &str, extra: Option<&str>) -> String {
+        let mut instruction = format!(
+            "{preamble}\n\
              Try again and make sure your answer includes the final \
              PATCHED CODE between the markers {patched_code_start} and \
              {patched_code_end}, each one alone on its line and without \
-             markdown fences.\n\
-             \n\
+             markdown fences.\n",
+            patched_code_start = Self::PATCHED_CODE_START,
+            patched_code_end = Self::PATCHED_CODE_END
+        );
+        if let Some(extra) = extra {
+            instruction.push_str(extra);
+            instruction.push('\n');
+        }
+        instruction.push_str(&format!(
+            "\n\
              The block must look like this:\n\
              \n\
              {patched_code_start}\n\
@@ -1040,19 +1128,31 @@ static inline struct feat *get_special_something(double option, struct device *d
              {patched_code_end}",
             patched_code_start = Self::PATCHED_CODE_START,
             patched_code_end = Self::PATCHED_CODE_END
-        )
+        ));
+        instruction
+    }
+
+    /// The user directive for a retry reason.
+    fn create_retry_instruction_for(reason: RetryReason) -> String {
+        match reason {
+            RetryReason::ParseFailure => Self::create_retry_instruction(),
+            RetryReason::PatchLike => Self::create_patch_like_retry_instruction(),
+        }
     }
 
     /// Query the endpoint chain and retry, one variant at a time, the
-    /// variants whose answer cannot be parsed.
+    /// variants whose answer cannot be used.
     ///
     /// `ApiClient::query` treats any well formed HTTP answer as a
     /// success, but a chat model can answer with prose that contains no
-    /// PATCHED CODE block. Such a variant is retried on its own with a
-    /// multi-turn conversation built from the messages it received, so
-    /// that the retry continues the chat of the endpoint that actually
-    /// answered: when the fallback answered, the retry goes to the
-    /// fallback, not to the endpoint that failed.
+    /// PATCHED CODE block, or with a PATCHED CODE block that looks like
+    /// a patch instead of code. Such a variant is retried on its own
+    /// with a multi-turn conversation built from the messages it
+    /// received, so that the retry continues the chat of the endpoint
+    /// that actually answered: when the fallback answered, the retry
+    /// goes to the fallback, not to the endpoint that failed. The
+    /// instruction explains what went wrong: a missing block, or a
+    /// block that looks like a patch.
     ///
     /// A retry that fails is a parse failure, not an endpoint failure:
     /// the fallback chain is not walked again, the original entries are
@@ -1061,6 +1161,7 @@ static inline struct feat *get_special_something(double option, struct device *d
         client: &ApiClient,
         api_request: &ApiRequest,
         endpoint: &EndpointConfig,
+        conflict: &Conflict,
         start_regex: &Regex,
         end_regex: &Regex,
     ) -> Result<QueryOutcome> {
@@ -1086,9 +1187,11 @@ static inline struct feat *get_special_something(double option, struct device *d
         }
 
         for (variant, entries) in response.iter_mut().enumerate() {
-            if Self::variant_answered(entries, start_regex, end_regex) {
+            let Some(reason) =
+                Self::variant_retry_reason(entries, start_regex, end_regex, conflict)
+            else {
                 continue;
-            }
+            };
             let variant_name = Self::get_variant_name(answered_by, variant);
             let variant_pipe = variant_name
                 .as_deref()
@@ -1105,22 +1208,34 @@ static inline struct feat *get_special_something(double option, struct device *d
                 log::warn!("Not retrying {}: no answer to continue", model);
                 continue;
             };
-            let retry = Self::build_retry_request(messages, answer);
+            let retry = Self::build_retry_request(
+                messages,
+                answer,
+                &Self::create_retry_instruction_for(reason),
+            );
 
             // The retry may replace the answer: log the original one, so
-            // that the parse failure stays diagnosable.
-            log::info!("Response (parse failure):\n{}", answer);
+            // that the failure stays diagnosable.
+            log::info!("Response ({}):\n{}", reason.description(), answer);
 
             println!(
-                " - {} retrying (parse failure){}",
-                answered_by.name, variant_pipe
+                " - {} retrying ({}){}",
+                answered_by.name,
+                reason.description(),
+                variant_pipe
             );
             let parsed = match client
                 .query_variant(&RequestPayload::Messages(retry), endpoint_index, variant)
                 .await
             {
                 Ok(retry) if !retry.entries.iter().all(Result::is_err) => {
-                    let parsed = Self::variant_answered(&retry.entries, start_regex, end_regex);
+                    let parsed = Self::variant_retry_reason(
+                        &retry.entries,
+                        start_regex,
+                        end_regex,
+                        conflict,
+                    )
+                    .is_none();
                     *entries = retry.entries;
                     parsed
                 }
@@ -1174,12 +1289,15 @@ mod tests {
     }
 
     fn answered(response: &ApiResponse) -> bool {
+        let conflict = test_conflict();
         response.iter().any(|entries| {
-            ConflictResolver::variant_answered(
+            ConflictResolver::variant_retry_reason(
                 entries,
                 &ConflictResolver::start_regex(),
                 &ConflictResolver::end_regex(),
+                &conflict,
             )
+            .is_none()
         })
     }
 
@@ -1293,6 +1411,18 @@ mod tests {
         }
     }
 
+    fn test_conflict() -> Conflict {
+        Conflict::default()
+    }
+
+    fn patch_like_answer() -> String {
+        format!(
+            "{start}\n-old line\n+new line\n{end}",
+            start = ConflictResolver::PATCHED_CODE_START,
+            end = ConflictResolver::PATCHED_CODE_END
+        )
+    }
+
     async fn query(endpoint: &EndpointConfig) -> QueryOutcome {
         let client = ApiClient::new(
             endpoint.clone(),
@@ -1307,6 +1437,7 @@ mod tests {
             &client,
             &request,
             endpoint,
+            &test_conflict(),
             &ConflictResolver::start_regex(),
             &ConflictResolver::end_regex(),
         )
@@ -1315,32 +1446,88 @@ mod tests {
     }
 
     #[test]
-    fn test_variant_answered() {
+    fn test_variant_retry_reason() {
         let start = ConflictResolver::start_regex();
         let end = ConflictResolver::end_regex();
+        let conflict = test_conflict();
         // A transport error is not an answer.
-        assert!(!ConflictResolver::variant_answered(
-            &[Err(anyhow::anyhow!("boom"))],
-            &start,
-            &end
-        ));
-        // A well formed but unparseable answer is not an answer either.
-        assert!(!ConflictResolver::variant_answered(
-            &[response_entry("hello")],
-            &start,
-            &end
-        ));
-        assert!(ConflictResolver::variant_answered(
-            &[response_entry(&usable_answer())],
-            &start,
-            &end
-        ));
+        assert_eq!(
+            ConflictResolver::variant_retry_reason(
+                &[Err(anyhow::anyhow!("boom"))],
+                &start,
+                &end,
+                &conflict
+            ),
+            Some(RetryReason::ParseFailure)
+        );
+        // A well formed but unparseable answer is a parse failure.
+        assert_eq!(
+            ConflictResolver::variant_retry_reason(
+                &[response_entry("hello")],
+                &start,
+                &end,
+                &conflict
+            ),
+            Some(RetryReason::ParseFailure)
+        );
+        // An answer whose PATCHED CODE block looks like a patch is a
+        // patch-like output, not a parse failure.
+        assert_eq!(
+            ConflictResolver::variant_retry_reason(
+                &[response_entry(&patch_like_answer())],
+                &start,
+                &end,
+                &conflict
+            ),
+            Some(RetryReason::PatchLike)
+        );
         // A usable beam is enough: the whole cohort is preserved.
-        assert!(ConflictResolver::variant_answered(
-            &[response_entry("hello"), response_entry(&usable_answer())],
-            &start,
-            &end
-        ));
+        assert_eq!(
+            ConflictResolver::variant_retry_reason(
+                &[
+                    response_entry(&patch_like_answer()),
+                    response_entry(&usable_answer()),
+                ],
+                &start,
+                &end,
+                &conflict
+            ),
+            None
+        );
+        assert_eq!(
+            ConflictResolver::variant_retry_reason(
+                &[response_entry(&usable_answer())],
+                &start,
+                &end,
+                &conflict
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_strip_context() {
+        let conflict = Conflict {
+            head_context: "head\n".to_string(),
+            tail_context: "tail\n".to_string(),
+            ..Default::default()
+        };
+        // The parsed payload carries the context around the code.
+        assert_eq!(
+            ConflictResolver::strip_context("head\ncode\ntail\n", &conflict),
+            "code\n"
+        );
+        // Without the leading newline before the tail context: the
+        // extra newline stays, which is harmless for the patch check.
+        assert_eq!(
+            ConflictResolver::strip_context("head\ncode\n\ntail\n", &conflict),
+            "code\n\n"
+        );
+        // Context that does not match is left alone.
+        assert_eq!(
+            ConflictResolver::strip_context("other\ncode\nother\n", &conflict),
+            "other\ncode\nother\n"
+        );
     }
 
     #[test]
@@ -1383,6 +1570,33 @@ mod tests {
     }
 
     #[test]
+    fn test_patch_like_retry_instruction_is_parseable() {
+        let instruction = ConflictResolver::create_patch_like_retry_instruction();
+        // A fenced example would invite the model to echo the fences.
+        assert!(!instruction.contains(ConflictResolver::FENCE));
+        assert!(instruction.contains("looks like a patch"));
+        let parsed = ConflictResolver::parse_response_with(
+            &instruction,
+            &ConflictResolver::start_regex(),
+            &ConflictResolver::end_regex(),
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+    }
+
+    #[test]
+    fn test_retry_instruction_for() {
+        assert_eq!(
+            ConflictResolver::create_retry_instruction_for(RetryReason::ParseFailure),
+            ConflictResolver::create_retry_instruction()
+        );
+        assert_eq!(
+            ConflictResolver::create_retry_instruction_for(RetryReason::PatchLike),
+            ConflictResolver::create_patch_like_retry_instruction()
+        );
+    }
+
+    #[test]
     fn test_build_retry_request_stacks_the_answer() {
         let endpoint: EndpointConfig =
             serde_yaml::from_str("name: e\nurl: https://example.com\ntype: openai\n").unwrap();
@@ -1393,17 +1607,15 @@ mod tests {
         let Some(RequestPayload::Messages(messages)) = request.payload(0, 0) else {
             panic!("expected chat messages");
         };
-        let retry = ConflictResolver::build_retry_request(messages, "bad answer");
+        let instruction = ConflictResolver::create_retry_instruction();
+        let retry = ConflictResolver::build_retry_request(messages, "bad answer", &instruction);
         assert_eq!(retry.len(), messages.len() + 2);
         // The retry conversation replays the original one verbatim.
         assert_eq!(&retry[..messages.len()], messages.as_slice());
         assert_eq!(retry[messages.len()].role, MessageRole::Assistant);
         assert_eq!(retry[messages.len()].content, "bad answer");
         assert_eq!(retry[messages.len() + 1].role, MessageRole::User);
-        assert_eq!(
-            retry[messages.len() + 1].content,
-            ConflictResolver::create_retry_instruction()
-        );
+        assert_eq!(retry[messages.len() + 1].content, instruction);
     }
 
     #[tokio::test]
@@ -1443,6 +1655,40 @@ mod tests {
                 .unwrap()
                 .contains(ConflictResolver::PATCHED_CODE_START)
         );
+    }
+
+    #[tokio::test]
+    async fn test_patch_like_answer_triggers_patch_like_retry() {
+        // The answer parses but its PATCHED CODE block looks like a
+        // patch: the retry must carry the patch-specific instruction,
+        // not the generic parse-failure one.
+        let server = FakeOpenAi::new(|request| {
+            if request["messages"].as_array().unwrap().len() == 2 {
+                openai_reply(&patch_like_answer(), "stop")
+            } else {
+                openai_reply(&usable_answer(), "stop")
+            }
+        });
+        let endpoint = server.endpoint("primary");
+        let QueryOutcome {
+            response,
+            fallback,
+            retried,
+        } = query(&endpoint).await;
+        assert!(fallback.is_none());
+        assert!(answered(&response));
+        assert_eq!(retried, [(0, true)]);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let retry = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(retry.len(), 4);
+        assert_eq!(
+            retry[2],
+            json!({"role": "assistant", "content": patch_like_answer()})
+        );
+        let instruction = retry[3]["content"].as_str().unwrap();
+        assert!(instruction.contains("looks like a patch"), "{instruction}");
+        assert!(!instruction.contains("no valid PATCHED CODE block was found"));
     }
 
     #[tokio::test]
