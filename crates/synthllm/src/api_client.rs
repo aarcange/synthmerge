@@ -1155,6 +1155,10 @@ impl ApiClient {
     where
         F: Fn(&str, &mut Vec<String>, f64) -> Result<R>,
     {
+        // TEMPORARY DEBUG BREAK — forces a non-retriable error on every
+        // request to exercise the endpoint-failure path. Revert to remove.
+        //bail!(ApiRequestError::ExceedContextSize);
+
         let start = std::time::Instant::now();
         let mut last_error = None;
         let mut delay = Duration::from_millis(self.endpoint.delay);
