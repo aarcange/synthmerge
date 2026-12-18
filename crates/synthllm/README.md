@@ -39,7 +39,6 @@ consumer crate.
   - provider usage limits,
   - content-filter recitations,
   - incomplete generations,
-  - mid-stream body truncation,
   - request timeouts (the request is abandoned for the endpoint, fallbacks
     are still tried; this saves energy on long generations).
 - **Streaming with SSE.** Enable with `stream: true` in the endpoint
