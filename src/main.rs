@@ -126,6 +126,7 @@ async fn main() -> Result<()> {
             args.get_cache_path(),
             args.cache_overwrite,
             git_utils.retries == 0,
+            resolution_mode,
         );
         let resolved = resolver
             .resolve_conflicts(&conflicts, &prev_conflicts)

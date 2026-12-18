@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use synthcore::conflict::{CommitType, Conflict, ResolvedConflict};
 use synthcore::diff::create_diff;
+use synthcore::git_utils::ResolutionMode;
 use synthllm::api_client::{
     ApiClient, ApiRequest, ApiResponse, ApiResponseEntry, Message, MessageRole, RequestPayload,
 };
@@ -102,6 +103,7 @@ pub struct ConflictResolver<'a> {
     /// Whether the endpoints may fall back to their `fallbacks` list,
     /// see `ApiClient::with_fallbacks`.
     fallbacks: bool,
+    resolution_mode: ResolutionMode,
 }
 
 impl<'a> ConflictResolver<'a> {
@@ -142,6 +144,7 @@ impl<'a> ConflictResolver<'a> {
         cache_path: Option<String>,
         cache_overwrite: bool,
         reject_no_change: bool,
+        resolution_mode: ResolutionMode,
     ) -> Self {
         let mut lmdb_cache: Option<Arc<LmdbCacheImpl>> = None;
         if let Some(ref path) = cache_path {
@@ -159,6 +162,7 @@ impl<'a> ConflictResolver<'a> {
             reject_no_change,
             lmdb_cache,
             fallbacks: true,
+            resolution_mode,
         }
     }
 
@@ -714,9 +718,18 @@ impl<'a> ConflictResolver<'a> {
             }
         }
 
+        // In vibe modes a recoverable failure of every primary model
+        // discards the non-primary solutions so the file can be retried
+        // with an enlarged context. Interactive mode keeps them for
+        // review instead.
+        let suppress_non_primary = matches!(
+            self.resolution_mode,
+            ResolutionMode::VibeWithMarkers | ResolutionMode::VibeWithPatchLocator
+        );
         let [non_primary, primary] = status;
-        if (primary.no_solutions && primary.recoverable)
-            || (primary.no_solutions && non_primary.no_solutions && non_primary.recoverable)
+        if suppress_non_primary
+            && ((primary.no_solutions && primary.recoverable)
+                || (primary.no_solutions && non_primary.no_solutions && non_primary.recoverable))
         {
             resolver_errors
                 .retry_files
@@ -1819,7 +1832,15 @@ mod tests {
             }
         });
         let config = local_config(vec![server.endpoint("good"), server.endpoint("bad")]);
-        let resolver = ConflictResolver::new(&config, None, true, None, false, false);
+        let resolver = ConflictResolver::new(
+            &config,
+            None,
+            true,
+            None,
+            false,
+            false,
+            ResolutionMode::Interactive,
+        );
         let conflict = Conflict {
             file_path: "a.c".to_string(),
             ..Default::default()
@@ -1861,7 +1882,15 @@ mod tests {
             std::path::Path::new("test.yaml"),
         )
         .unwrap();
-        let resolver = ConflictResolver::new(&config, None, true, None, false, false);
+        let resolver = ConflictResolver::new(
+            &config,
+            None,
+            true,
+            None,
+            false,
+            false,
+            ResolutionMode::Interactive,
+        );
         let endpoints = config.get_all_endpoints();
         // A conflict with an empty conflict_code is a pure insertion
         // point: the resolved version only adds lines.
@@ -1895,7 +1924,15 @@ mod tests {
         let mut endpoint = server.endpoint("secondary");
         endpoint.primary = false;
         let config = local_config(vec![endpoint]);
-        let resolver = ConflictResolver::new(&config, None, true, None, false, false);
+        let resolver = ConflictResolver::new(
+            &config,
+            None,
+            true,
+            None,
+            false,
+            false,
+            ResolutionMode::Interactive,
+        );
         let conflict = Conflict {
             file_path: "a.c".to_string(),
             commit_type: CommitType::Clean,

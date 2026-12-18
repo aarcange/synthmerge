@@ -10,7 +10,7 @@ use std::fs::File;
 use std::path::Path;
 use synthcore::conflict::Conflict;
 use synthcore::diff::create_diff;
-use synthcore::git_utils::{ContextLines, GitUtils};
+use synthcore::git_utils::{ContextLines, GitUtils, ResolutionMode};
 use synthllm::config::{Config, EndpointTypeConfig};
 use synthllm::prob::logprob_to_prob;
 
@@ -628,6 +628,9 @@ impl Bench {
                 args.get_cache_path(),
                 args.cache_overwrite,
                 false,
+                // A benchmark scores every candidate: keep all solutions
+                // instead of suppressing non-primary ones for a retry.
+                ResolutionMode::Interactive,
             )
             // A benchmark measures one model: never let a fallback
             // answer in its place, even if the configuration declares
