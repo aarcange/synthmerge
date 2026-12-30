@@ -121,9 +121,9 @@ impl<'a> ConflictResolver<'a> {
     const PATCHED_CODE_START: &'static str = "<|patched_code|>";
     const PATCHED_CODE_END: &'static str = "<|/patched_code|>";
     const REGEXP_PATCHED_CODE_START: &'static str =
-        r"(?ms)^(?:```)?[{<|]{1,3}patched_code[|>}]{1,3}$\n";
+        r"(?ms)^(?:```)?(?:[{<|]{1,3}|< \|)patched_code[|>}]{1,3}$\n";
     const REGEXP_PATCHED_CODE_END: &'static str =
-        r"(?ms)^[{<|/]{1,4}patched_code[|>}]{1,3}(?:```)?$";
+        r"(?ms)^(?:[{<|/]{1,4}|< \|/)patched_code[|>}]{1,3}(?:```)?$";
 
     pub fn patched_code_markers() -> PatchedCodeMarkers {
         PatchedCodeMarkers::new(Self::PATCHED_CODE_START, Self::PATCHED_CODE_END)

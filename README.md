@@ -405,7 +405,7 @@ The following statistics were generated using the `synthmerge_bench` tool on a C
 
 This measurement used only new test data never exposed to the model during the fine tuning process.
 
-![Benchmark Results](https://gitlab.com/aarcange/synthmerge-assets/-/raw/main/synthmerge_bench-20261218.jpg)
+![Benchmark Results](https://gitlab.com/aarcange/synthmerge-assets/-/raw/main/synthmerge_bench-20261230.jpg)
 
 ### The Numbers
 
@@ -735,6 +735,14 @@ Model: Claude Opus 4.7 (default)
   Error Rate: 0.35% (4/1129)
   Average tokens: 7144.33
   Average duration: 3.45 s
+
+Model: Muse-Glimmer-1.5-30B-INT4-Q4_K {0.4.7}
+  Accuracy: 65.37% (738/1129)
+  Accuracy (aligned): 69.80% (788/1129)
+  Accuracy (stripped): 76.53% (864/1129)
+  Error Rate: 0.00% (0/1129)
+  Average input tokens: 4361.84
+  Average output tokens: 3591.42
 
 Model: Claude Opus 4.6 (no_diff)
   Accuracy: 65.28% (737/1129)

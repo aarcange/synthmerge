@@ -58,6 +58,7 @@ models = [
     "GLM 5.3 (high) {0.3.16}",
     "Devstral-Small-2-24B-Instruct-2512-UD-Q6_K_XL (default)",
     "Muse-Spark-Open-816B-A42B-NVFP4 (none, temp 0) {0.4.1}",
+    "Muse-Glimmer-1.5-30B-INT4-Q4_K {0.4.7}",
 ]
 
 
@@ -226,7 +227,7 @@ def is_open_source(model_name):
         "deepseek",
         "glm",
         "devstral",
-        "muse-spark-open",
+        "muse",
         "ergo",
         "inkling",
     ]
