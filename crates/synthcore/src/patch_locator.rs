@@ -1810,6 +1810,121 @@ mod tests {
         )
     }
 
+    fn test_locator_with_lines(lines: Vec<&str>) -> PatchLocator {
+        PatchLocator::new(
+            Arc::new(String::new()),
+            Arc::new(String::new()),
+            Arc::new(lines.into_iter().map(|s| s.to_string()).collect()),
+            Arc::new(String::new()),
+            Arc::new(String::new()),
+            None,
+            ContextLines {
+                code_context_lines: 3,
+                diff_context_lines: 3,
+                patch_context_lines: 3,
+                extra_conflict_lines: 0,
+            },
+            200000,
+            false,
+        )
+    }
+
+    #[test]
+    fn test_calc_distances_tie_prefers_lowest_index() {
+        // The same context block appears at two positions; both match
+        // perfectly. On a tie the lowest scan index must be selected.
+        let lines: Vec<&str> = vec![
+            "filler 0\n",
+            "filler 1\n",
+            "aaa\n",
+            "bbb\n",
+            "filler 4\n",
+            "filler 5\n",
+            "filler 6\n",
+            "filler 7\n",
+            "filler 8\n",
+            "filler 9\n",
+            "filler 10\n",
+            "filler 11\n",
+            "aaa\n",
+            "bbb\n",
+            "filler 14\n",
+            "filler 15\n",
+        ];
+        let locator = test_locator_with_lines(lines);
+        let context = vec!["aaa\n".to_string(), "bbb\n".to_string()];
+        let result = locator
+            .calc_distances(&context, 0..16, (false, 0.75))
+            .unwrap();
+        let (_, offset) = result.expect("context must be found");
+        assert_eq!(offset, 4);
+    }
+
+    #[test]
+    fn test_calc_distances_prefers_lower_distance_over_lower_index() {
+        // A worse match earlier in the scan must not beat a better
+        // match later on.
+        let lines: Vec<&str> = vec![
+            "aaa\n",
+            "XXX\n",
+            "filler 2\n",
+            "filler 3\n",
+            "aaa\n",
+            "bbb\n",
+        ];
+        let locator = test_locator_with_lines(lines);
+        let context = vec!["aaa\n".to_string(), "bbb\n".to_string()];
+        let result = locator
+            .calc_distances(&context, 0..6, (false, 0.75))
+            .unwrap();
+        let (_, offset) = result.expect("context must be found");
+        assert_eq!(offset, 6);
+    }
+
+    #[test]
+    fn test_relocate_both_relocates_stale_conflict() {
+        // The conflict markers were placed by git before an unrelated
+        // insertion shifted the file; relocate_both must move the
+        // conflict range onto the real head/tail contexts.
+        let lines: Vec<&str> = vec![
+            "junk\n", "head1\n", "head2\n", "A\n", "B\n", "tail1\n", "tail2\n",
+        ];
+        let locator = test_locator_with_lines(lines);
+        let mut conflict = Conflict {
+            local_start: 0,
+            local_end: 2,
+            ..Default::default()
+        };
+        let head = vec!["head1\n".to_string(), "head2\n".to_string()];
+        let tail = vec!["tail1\n".to_string(), "tail2\n".to_string()];
+        let moved = locator
+            .relocate_both(&mut conflict, (0, 7), &head, &tail, 2, 2)
+            .unwrap();
+        assert!(moved);
+        assert_eq!(conflict.local_start, 3);
+        assert_eq!(conflict.local_end, 5);
+        assert_eq!(conflict.conflict_code, "A\nB\n");
+    }
+
+    #[test]
+    fn test_relocate_both_keeps_correctly_placed_conflict() {
+        let lines: Vec<&str> = vec!["head1\n", "head2\n", "A\n", "B\n", "tail1\n", "tail2\n"];
+        let locator = test_locator_with_lines(lines);
+        let mut conflict = Conflict {
+            local_start: 2,
+            local_end: 4,
+            ..Default::default()
+        };
+        let head = vec!["head1\n".to_string(), "head2\n".to_string()];
+        let tail = vec!["tail1\n".to_string(), "tail2\n".to_string()];
+        let moved = locator
+            .relocate_both(&mut conflict, (0, 6), &head, &tail, 2, 2)
+            .unwrap();
+        assert!(!moved);
+        assert_eq!(conflict.local_start, 2);
+        assert_eq!(conflict.local_end, 4);
+    }
+
     fn parse_hunks(diff: &str, clean: bool) -> Vec<Hunk> {
         let locator = test_locator();
         if clean {
