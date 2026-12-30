@@ -1913,6 +1913,56 @@ mod tests {
     }
 
     #[test]
+    fn test_relocate_both_falls_back_to_pairwise_search() {
+        // The directly selected offsets (head at git's position, tail
+        // at the nearest matching block) produce a range shorter than
+        // min_len, so the direct selection must be rejected and the
+        // bounded pairwise search must find the farther tail block.
+        let lines: Vec<&str> = vec![
+            "junk\n",
+            "head1\n",
+            "head2\n",
+            "A\n",
+            "B\n",
+            "tail1\n",
+            "tail2\n",
+            "filler 7\n",
+            "filler 8\n",
+            "filler 9\n",
+            "filler 10\n",
+            "filler 11\n",
+            "filler 12\n",
+            "filler 13\n",
+            "filler 14\n",
+            "filler 15\n",
+            "filler 16\n",
+            "tail1\n",
+            "tail2\n",
+        ];
+        let locator = test_locator_with_lines(lines);
+        let mut conflict = Conflict {
+            local_start: 0,
+            local_end: 2,
+            ..Default::default()
+        };
+        let head = vec!["head1\n".to_string(), "head2\n".to_string()];
+        let tail = vec!["tail1\n".to_string(), "tail2\n".to_string()];
+        // expected_lines_min = 1000 -> min_len = 10, so the direct
+        // range [3,5) (len 2) is rejected and the pairwise search must
+        // select the far tail block at [17,19).
+        let moved = locator
+            .relocate_both(&mut conflict, (0, 19), &head, &tail, 1000, 2)
+            .unwrap();
+        assert!(moved);
+        assert_eq!(conflict.local_start, 3);
+        assert_eq!(conflict.local_end, 17);
+        assert_eq!(
+            conflict.conflict_code,
+            "A\nB\ntail1\ntail2\nfiller 7\nfiller 8\nfiller 9\nfiller 10\nfiller 11\nfiller 12\nfiller 13\nfiller 14\nfiller 15\nfiller 16\n"
+        );
+    }
+
+    #[test]
     fn test_relocate_both_keeps_correctly_placed_conflict() {
         let lines: Vec<&str> = vec!["head1\n", "head2\n", "A\n", "B\n", "tail1\n", "tail2\n"];
         let locator = test_locator_with_lines(lines);
