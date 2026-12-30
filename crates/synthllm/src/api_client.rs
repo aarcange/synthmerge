@@ -752,25 +752,35 @@ impl ApiClient {
                     bail!(ApiRequestError::IncompleteGeneration);
                 }
 
-                let content = json_response
+                // A response with finish_reason "stop" and no content
+                // (zero completion tokens) is a valid, if useless,
+                // response: the model chose to emit nothing. Treat it
+                // as an empty string instead of a transport error so it
+                // is not retried with backoff; the caller decides what
+                // an empty answer means.
+                let choice = json_response
                     .get("choices")
-                    .and_then(|choices| choices.get(0))
-                    .and_then(|choice| choice.get("message"))
-                    .and_then(|message| message.get("content"))
-                    .or_else(|| {
-                        json_response
-                            .get("choices")
-                            .and_then(|choices| choices.get(0))
-                            .and_then(|choice| choice.get("text"))
-                    })
-                    .and_then(|content| content.as_str())
+                    .and_then(|choices| choices.as_array())
+                    .and_then(|choices| choices.first())
                     .with_context(|| {
                         log::warn!(
-                            "Failed to extract content from response:\n{}",
+                            "Failed to extract choices from response:\n{}",
                             serde_json::to_string_pretty(&json_response).unwrap()
                         );
-                        "Failed to extract content from response"
+                        "Failed to extract choices from response"
                     })?;
+                let content = choice
+                    .get("message")
+                    .and_then(|message| message.get("content"))
+                    .or_else(|| choice.get("text"))
+                    .and_then(|content| content.as_str())
+                    .unwrap_or_else(|| {
+                        log::info!(
+                            "Endpoint {} returned finish_reason stop with no tokens",
+                            self.endpoint.name
+                        );
+                        ""
+                    });
 
                 let logprob = if perplexity_search.is_some() {
                     None
@@ -951,6 +961,12 @@ impl ApiClient {
                     bail!(ApiRequestError::IncompleteGeneration);
                 }
 
+                // A response with stop_reason "end_turn" and no text
+                // block (e.g. zero output tokens) is a valid, if
+                // useless, response: treat it as an empty string
+                // instead of a transport error so it is not retried
+                // with backoff; the caller decides what an empty
+                // answer means.
                 let content = json_response
                     .get("content")
                     .and_then(|choices| choices.as_array())
@@ -962,13 +978,13 @@ impl ApiClient {
                             choice.get("text").and_then(|text| text.as_str())
                         })
                     })
-                    .with_context(|| {
-                        log::warn!(
-                            "Failed to extract content from response:\n{}",
-                            serde_json::to_string_pretty(&json_response).unwrap()
+                    .unwrap_or_else(|| {
+                        log::info!(
+                            "Endpoint {} returned stop_reason end_turn with no tokens",
+                            self.endpoint.name
                         );
-                        "Failed to extract content from response"
-                    })?;
+                        ""
+                    });
 
                 let mut perplexity = Vec::<String>::new();
                 let logprob = prob::logprob(&json_response, &mut perplexity, &self.markers);
