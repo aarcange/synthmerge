@@ -934,11 +934,13 @@ impl PatchLocator {
         }
     }
 
+    /// Candidates within max_context_distance are ranked by distance;
+    /// on ties the lowest scan index wins.
     fn calc_distances(
         &self,
         head_context: &[String],
         range: std::ops::Range<usize>,
-        (anchored, tail, max_context_distance): (bool, bool, f64),
+        (tail, max_context_distance): (bool, f64),
     ) -> Result<Option<(Vec<f64>, usize)>> {
         let cache = self.lmdb_cache.as_deref();
         let merged_local_lines = if tail {
@@ -964,7 +966,6 @@ impl PatchLocator {
                 head_context_str.as_bytes(),
                 merged_local_lines_str.as_bytes(),
                 format!("{:?}", tail).as_bytes(),
-                format!("{:?}", anchored).as_bytes(),
                 format!("{:?}", max_context_distance).as_bytes(),
             ]);
             if let Some(cached) = cache.get_cached_response(&cache_key) {
@@ -975,8 +976,6 @@ impl PatchLocator {
         }
 
         let head_context_len = head_context.len();
-        let mut min_distance = f64::MAX;
-        let mut offset = usize::MAX;
 
         let total_iterations = (range.len() + 1).saturating_sub(head_context_len);
         let mut distances = Vec::with_capacity(total_iterations);
@@ -1001,21 +1000,10 @@ impl PatchLocator {
 
                     let handle = s.spawn(move || {
                         let mut local_distances = Vec::with_capacity(end_idx - start_idx);
-                        let mut local_min_distance = f64::MAX;
-                        let mut local_offset = usize::MAX;
 
                         for i in start_idx..end_idx {
-                            let end = if !anchored {
-                                i + head_context_len
-                            } else {
-                                merged_local_lines.len()
-                            };
-                            let candidate = &merged_local_lines[i..end];
-                            if !anchored {
-                                assert_eq!(candidate.len(), head_context_len);
-                            } else {
-                                assert!(candidate.len() >= head_context_len);
-                            }
+                            let candidate = &merged_local_lines[i..i + head_context_len];
+                            assert_eq!(candidate.len(), head_context_len);
                             let candidate = candidate.join("");
                             let distance = nstr::levenshtein(&candidate, head_context_str);
                             if distance > max_context_distance {
@@ -1023,31 +1011,27 @@ impl PatchLocator {
                                 continue;
                             }
                             local_distances.push(distance);
-                            if distance < local_min_distance {
-                                local_offset = i;
-                                local_min_distance = distance;
-                            }
                         }
-                        (local_distances, local_min_distance, local_offset)
+                        local_distances
                     });
                     handles.push(handle);
                 }
 
                 for handle in handles {
-                    let (local_distances, local_min_distance, local_offset) =
-                        handle.join().unwrap();
-                    distances.extend(local_distances);
-                    if local_min_distance < min_distance {
-                        min_distance = local_min_distance;
-                        offset = local_offset;
-                    }
+                    distances.extend(handle.join().unwrap());
                 }
             });
         }
 
-        let result = if offset == usize::MAX {
-            None
-        } else {
+        // Lowest distance wins; on ties the lowest scan index wins
+        let best = distances
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| **d != f64::MAX)
+            .min_by(|(ia, da), (ib, db)| da.total_cmp(db).then(ia.cmp(ib)))
+            .map(|(i, _)| i);
+
+        let result = if let Some(offset) = best {
             let distances = if tail {
                 distances.iter().rev().cloned().collect::<Vec<_>>()
             } else {
@@ -1061,6 +1045,8 @@ impl PatchLocator {
             let offset = if tail { range.len() - offset } else { offset };
 
             Some((distances, offset))
+        } else {
+            None
         };
 
         if let Some(cache) = cache {
@@ -1128,7 +1114,7 @@ impl PatchLocator {
             self.calc_distances(
                 head_context,
                 prev_local_end..next_local_start,
-                (false, false, max_context_distance),
+                (false, max_context_distance),
             )?,
             prev_distance,
             &mut min_distance,
@@ -1153,7 +1139,7 @@ impl PatchLocator {
             self.calc_distances(
                 tail_context,
                 prev_local_end..next_local_start,
-                (false, true, max_context_distance),
+                (true, max_context_distance),
             )?,
             prev_distance,
             &mut min_distance,
@@ -1241,14 +1227,14 @@ impl PatchLocator {
         &self,
         conflict: &mut Conflict,
         prev_local_end: usize,
-        next_local_start: usize,
+        scan_end: usize,
         context: &[String],
     ) -> Result<bool> {
         let max_context_distance = self.calc_max_context_distance(conflict, context);
         let Some((_, offset)) = self.calc_distances(
             context,
-            prev_local_end..next_local_start,
-            (true, false, max_context_distance),
+            prev_local_end..scan_end,
+            (false, max_context_distance),
         )?
         else {
             log::debug!(
@@ -1257,7 +1243,7 @@ impl PatchLocator {
                 conflict.local_start,
                 conflict.local_end,
                 context.len(),
-                next_local_start - prev_local_end
+                scan_end - prev_local_end
             );
             return Ok(false);
         };
@@ -1272,15 +1258,15 @@ impl PatchLocator {
     fn relocate_tail(
         &self,
         conflict: &mut Conflict,
-        prev_local_end: usize,
+        scan_start: usize,
         next_local_start: usize,
         context: &[String],
     ) -> Result<bool> {
         let max_context_distance = self.calc_max_context_distance(conflict, context);
         let Some((_, offset)) = self.calc_distances(
             context,
-            prev_local_end..next_local_start,
-            (true, true, max_context_distance),
+            scan_start..next_local_start,
+            (true, max_context_distance),
         )?
         else {
             log::debug!(
@@ -1289,11 +1275,11 @@ impl PatchLocator {
                 conflict.local_start,
                 conflict.local_end,
                 context.len(),
-                next_local_start - prev_local_end
+                next_local_start - scan_start
             );
             return Ok(false);
         };
-        let offset = prev_local_end + offset;
+        let offset = scan_start + offset;
         if offset > conflict.local_end {
             self.update_conflict_code(conflict, conflict.local_start, offset);
             return Ok(true);
@@ -1316,11 +1302,8 @@ impl PatchLocator {
             return Ok(false);
         }
         let max_context_distance = Self::MAX_BASE_DISTANCE;
-        let Some((_, offset)) = self.calc_distances(
-            &lines,
-            range.clone(),
-            (false, reverse, max_context_distance),
-        )?
+        let Some((_, offset)) =
+            self.calc_distances(&lines, range.clone(), (reverse, max_context_distance))?
         else {
             return Ok(false);
         };
@@ -1352,11 +1335,8 @@ impl PatchLocator {
             return Ok(false);
         }
         let max_context_distance = Self::MAX_BASE_DISTANCE / 2.;
-        let Some((_, offset)) = self.calc_distances(
-            &lines,
-            range.clone(),
-            (false, reverse, max_context_distance),
-        )?
+        let Some((_, offset)) =
+            self.calc_distances(&lines, range.clone(), (reverse, max_context_distance))?
         else {
             return Ok(false);
         };
