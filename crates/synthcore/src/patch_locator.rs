@@ -1170,10 +1170,18 @@ impl PatchLocator {
         let (Some(head_distances), Some(tail_distances)) = (head_distances, tail_distances) else {
             return Ok(false);
         };
-        let best = if head_offset > tail_offset {
-            let min_len = expected_lines_min / Self::RELOCATE_BOTH_LENGTH_FACTOR;
-            let max_len = expected_lines_max * Self::RELOCATE_BOTH_LENGTH_FACTOR;
+        let min_len = expected_lines_min / Self::RELOCATE_BOTH_LENGTH_FACTOR;
+        let max_len = expected_lines_max * Self::RELOCATE_BOTH_LENGTH_FACTOR;
 
+        // The directly selected offsets are usable only when they are
+        // ordered and the resulting range fits the expected length
+        // bounds; otherwise fall back to the bounded pairwise search.
+        let direct = (head_offset <= tail_offset)
+            .then(|| tail_offset - head_offset)
+            .filter(|&len| len >= min_len && len <= max_len)
+            .map(|_| (0., head_offset, tail_offset));
+
+        let best = direct.or_else(|| {
             let mut best: Option<(f64, usize, usize)> = None;
             for (i, &hd) in head_distances.iter().enumerate() {
                 if hd == f64::MAX {
@@ -1210,9 +1218,7 @@ impl PatchLocator {
                 }
             }
             best
-        } else {
-            Some((0., head_offset, tail_offset))
-        };
+        });
         let moved = if let Some((_, head, tail)) = best {
             let moved = head != conflict.local_start || tail != conflict.local_end;
             self.update_conflict_code(conflict, head, tail);
