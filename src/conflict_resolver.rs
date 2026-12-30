@@ -1439,7 +1439,7 @@ mod tests {
 
         fn endpoint(&self, name: &str) -> EndpointConfig {
             serde_yaml::from_str(&format!(
-                "name: {name}\nurl: {}\ntype: openai\ndelay: 0\nretries: 1\ntimeout: 2000\njson: {{model: {name}}}\n",
+                "name: {name}\nurl: {}\ntype: openai\ndelay: 0\nretries: 0\ntimeout: 2000\njson: {{model: {name}}}\n",
                 self.url
             ))
             .unwrap()

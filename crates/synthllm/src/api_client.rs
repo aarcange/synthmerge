@@ -1216,7 +1216,7 @@ impl ApiClient {
             None => None,
         };
 
-        for _ in 0..self.endpoint.retries {
+        for _ in 0..=self.endpoint.retries {
             let headers = match self.create_headers().await {
                 Ok(headers) => headers,
                 Err(e) => {
@@ -1829,7 +1829,7 @@ variants:
             "name: patchpal
 url: http://127.0.0.1:{port}/v1
 type: patchpal
-retries: 1
+retries: 0
 "
         ))
         .unwrap();
@@ -1868,7 +1868,7 @@ retries: 1
             "name: patchpal
 url: http://127.0.0.1:{port}/v1
 type: patchpal
-retries: 1
+retries: 0
 "
         ))
         .unwrap();
@@ -1917,7 +1917,7 @@ retries: 1
                 "name: chat
 url: http://127.0.0.1:{port}/v1
 type: {mode}
-retries: 1
+retries: 0
 "
             ))
             .unwrap();
