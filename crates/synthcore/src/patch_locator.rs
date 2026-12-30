@@ -1176,10 +1176,23 @@ impl PatchLocator {
         // The directly selected offsets are usable only when they are
         // ordered and the resulting range fits the expected length
         // bounds; otherwise fall back to the bounded pairwise search.
+        // The score is the sum of the two selected context distances,
+        // indexed back into the filtered distance vectors, instead of
+        // a placeholder.
         let direct = (head_offset <= tail_offset)
             .then(|| tail_offset - head_offset)
             .filter(|&len| len >= min_len && len <= max_len)
-            .map(|_| (0., head_offset, tail_offset));
+            .and_then(|_| {
+                // head_distances[i] is the distance of the head window
+                // starting at prev_local_end + i; the selected window
+                // ends at head_offset.
+                let hd = head_distances.get(head_offset - prev_local_end - head_context_len)?;
+                // tail_distances[j] is the distance of the tail window
+                // starting at prev_local_end + j; the selected window
+                // starts at tail_offset.
+                let td = tail_distances.get(tail_offset - prev_local_end)?;
+                Some((hd + td, head_offset, tail_offset))
+            });
 
         let best = direct.or_else(|| {
             let mut best: Option<(f64, usize, usize)> = None;
